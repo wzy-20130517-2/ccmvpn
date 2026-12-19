@@ -55,6 +55,8 @@ public final class LocalSocksServer {
     private void handle(Socket c) {
         try {
             c.setTcpNoDelay(true);
+            c.setReceiveBufferSize(262144);
+            c.setSendBufferSize(262144);
             c.setSoTimeout(5000);
             DataInputStream in = new DataInputStream(c.getInputStream());
             if (in.readUnsignedByte() != 5) return;
@@ -74,6 +76,8 @@ public final class LocalSocksServer {
                     byte[] reply = new byte[2];
                     try {
                         up.setTcpNoDelay(true);
+                        up.setReceiveBufferSize(262144);
+                        up.setSendBufferSize(262144);
                         up.connect(upstream, 500);
                         up.getOutputStream().write(greeting);
                         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(6500);
@@ -112,7 +116,7 @@ public final class LocalSocksServer {
     private void copy(Socket source, Socket destination, boolean up) throws IOException {
         InputStream in = source.getInputStream();
         OutputStream out = destination.getOutputStream();
-        byte[] buf = new byte[32768];
+        byte[] buf = new byte[131072];
         int n;
         while ((n = in.read(buf)) != -1) {
             out.write(buf, 0, n);

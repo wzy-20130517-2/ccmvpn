@@ -79,6 +79,8 @@ final class NodeTransport implements Closeable {
             try {
                 if (listener.isClosed()) throw new IOException("已断开");
                 edge.setTcpNoDelay(true);
+                edge.setReceiveBufferSize(262144);
+                edge.setSendBufferSize(262144);
                 edge.connect(new InetSocketAddress(ip, 443), 3000);
                 return edge;
             } catch (IOException e) { drop(edge); failure = e; }
@@ -91,6 +93,8 @@ final class NodeTransport implements Closeable {
         try {
             local.setSoTimeout(3000);
             local.setTcpNoDelay(true);
+            local.setReceiveBufferSize(262144);
+            local.setSendBufferSize(262144);
             if (!authorized(local.getInputStream(), host, authorization)) return;
             local.setSoTimeout(0);
             try { remote = dial(); }
@@ -113,7 +117,7 @@ final class NodeTransport implements Closeable {
 
     private void pump(Socket source, Socket target) {
         try {
-            byte[] buffer = new byte[32768];
+            byte[] buffer = new byte[131072];
             InputStream input = source.getInputStream();
             java.io.OutputStream output = target.getOutputStream();
             int n;

@@ -80,10 +80,11 @@ public final class CcmVpnService extends VpnService {
         startCloudflared(host, tunnelPort, id);
         verifyNode(id, tunnelPort);
         if (active != id) return;
-        portServer = new LocalSocksServer(mode == Mode.PORT ? localPort : 0, tunnelPort,
-                mode == Mode.PORT ? counter : null);
-        int relayPort = portServer.start(() -> fail(id, "本地 SOCKS 监听失败"));
-        if (mode != Mode.PORT) {
+        int socksPort = tunnelPort;
+        if (mode == Mode.PORT) {
+            portServer = new LocalSocksServer(localPort, tunnelPort, counter);
+            socksPort = portServer.start(() -> fail(id, "本地 SOCKS 监听失败"));
+        } else {
             Builder builder = new Builder().setSession("CCMVPN Next").setMtu(1400).addAddress("198.18.0.1", 32);
             if (mode == Mode.GLOBAL) builder.addRoute("0.0.0.0", 0).addDnsServer("198.18.0.2");
             if (mode == Mode.APPS) {
@@ -94,7 +95,7 @@ public final class CcmVpnService extends VpnService {
                 for (String pkg : selected) try { builder.addAllowedApplication(pkg); } catch (Exception e) { throw new IOException("应用不可用: " + pkg, e); }
             } else builder.addDisallowedApplication(getPackageName());
             tun = builder.establish(); if (tun == null) throw new IOException("系统拒绝建立 VPN");
-            File config = writeHevConfig(relayPort);
+            File config = writeHevConfig(socksPort);
             TProxyService.TProxyStartService(config.getAbsolutePath(), tun.getFd());
             hevStarted = true;
         }
@@ -130,7 +131,7 @@ public final class CcmVpnService extends VpnService {
         File file = new File(getFilesDir(), "hev-tunnel.yml");
         File log = new File(getFilesDir(), "hev-tunnel.log");
         if (log.length() > 512 * 1024) try (FileOutputStream out = new FileOutputStream(log)) { out.getChannel().truncate(0); }
-        String text = "tunnel:\n  mtu: 1400\n  ipv4: 198.18.0.1\nsocks5:\n  port: " + socksPort + "\n  address: 127.0.0.1\n  udp: 'tcp'\nmapdns:\n  address: 198.18.0.2\n  port: 53\n  network: 100.64.0.0\n  netmask: 255.192.0.0\n  cache-size: 10000\nmisc:\n  task-stack-size: 86016\n  tcp-buffer-size: 65536\n  max-session-count: 256\n  connect-timeout: 15000\n  tcp-read-write-timeout: 300000\n  udp-read-write-timeout: 60000\n  log-level: warn\n  log-file: " + log.getAbsolutePath() + "\n";
+        String text = "tunnel:\n  mtu: 1400\n  ipv4: 198.18.0.1\nsocks5:\n  port: " + socksPort + "\n  address: 127.0.0.1\n  udp: 'tcp'\nmapdns:\n  address: 198.18.0.2\n  port: 53\n  network: 100.64.0.0\n  netmask: 255.192.0.0\n  cache-size: 10000\nmisc:\n  task-stack-size: 86016\n  tcp-buffer-size: 262144\n  max-session-count: 256\n  connect-timeout: 15000\n  tcp-read-write-timeout: 300000\n  udp-read-write-timeout: 60000\n  log-level: warn\n  log-file: " + log.getAbsolutePath() + "\n";
         try (FileOutputStream out = new FileOutputStream(file)) { out.write(text.getBytes(java.nio.charset.StandardCharsets.UTF_8)); }
         return file;
     }
