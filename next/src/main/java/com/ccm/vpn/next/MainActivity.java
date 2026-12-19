@@ -32,6 +32,7 @@ import java.util.Set;
 public final class MainActivity extends Activity {
     enum State { IDLE, STARTING, ONLINE, FAILED }
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static final int REQUEST_NOTIFICATIONS = 43;
     private static MainActivity current;
     private static State state = State.IDLE;
     private static String detail = "";
@@ -237,6 +238,23 @@ public final class MainActivity extends Activity {
     private void save() { settings.save(host, port, mode, String.join("\n", selected)); }
     private void requestVpn() {
         if (mode == Mode.APPS && selected.isEmpty()) { chooseApps(); return; }
+        if (android.os.Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                && !getPreferences(MODE_PRIVATE).getBoolean("asked_notifications", false)) {
+            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, REQUEST_NOTIFICATIONS);
+            return;
+        }
+        prepareVpn();
+    }
+
+    @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        if (request != REQUEST_NOTIFICATIONS) return;
+        if (results.length > 0) getPreferences(MODE_PRIVATE).edit().putBoolean("asked_notifications", true).apply();
+        prepareVpn();
+    }
+
+    private void prepareVpn() {
         Intent grant = mode == Mode.PORT ? null : VpnService.prepare(this);
         if (grant == null) startVpn(); else startActivityForResult(grant, 42);
     }

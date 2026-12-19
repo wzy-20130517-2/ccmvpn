@@ -33,6 +33,10 @@ public final class CcmVpnService extends VpnService {
     public static final String EXTRA_APPS = "apps";
     private static final String TAG = "CcmVpnNext";
     private static final int NOTIFICATION_ID = 41;
+    private static final String NO_RATE = "↑ —  ↓ —";
+    private final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
+    private Notification.Builder notification;
+    private String lastRate;
     private ParcelFileDescriptor tun;
     private LocalSocksServer portServer;
     private SpeedCounter counter;
@@ -53,7 +57,7 @@ public final class CcmVpnService extends VpnService {
             String host = intent.getStringExtra(EXTRA_HOST);
             int localPort = intent.getIntExtra(EXTRA_LOCAL_PORT, 1081);
             String apps = intent.getStringExtra(EXTRA_APPS);
-            startForegroundCompat("正在验证节点");
+            startForegroundCompat();
             worker.execute(() -> {
                 if (active != startId) return;
                 try { startAll(startId, mode, host, localPort, apps == null ? "" : apps); }
@@ -95,14 +99,15 @@ public final class CcmVpnService extends VpnService {
             hevStarted = true;
         }
         String description = mode == Mode.PORT ? "SOCKS5  ·  127.0.0.1:" + localPort : mode.title + "  ·  " + host;
-        new android.os.Handler(getMainLooper()).post(() -> {
+        main.post(() -> {
             if (active != id) return;
-            startForegroundCompat(description);
+            notification.setContentText(description);
             MainActivity.emitState(MainActivity.State.ONLINE, description);
+            updateSpeed(id, NO_RATE);
         });
         Process process = cloudflared;
         statThread = new Thread(() -> {
-            long[] prev = null; long prevAt = System.nanoTime();
+            long[] prev = new long[]{0, 0}; long prevAt = System.nanoTime();
             while (active == id) {
                 try { Thread.sleep(1000); } catch (InterruptedException e) { return; }
                 if (active != id) return;
@@ -110,14 +115,12 @@ public final class CcmVpnService extends VpnService {
                 try {
                     long[] s = mode == Mode.PORT ? new long[]{counter.uploaded(), counter.downloaded()} : TProxyService.TProxyGetStats();
                     long now = System.nanoTime();
-                    if (s == null || (mode != Mode.PORT && s.length != 4)) { MainActivity.emitStats("↑ --  ↓ --"); continue; }
+                    if (s == null || (mode != Mode.PORT && s.length != 4)) { publishSpeed(id, NO_RATE); continue; }
                     long tx = mode == Mode.PORT ? s[0] : s[1]; long rx = mode == Mode.PORT ? s[1] : s[3];
-                    if (prev != null) {
-                        double dt = (now - prevAt) / 1_000_000_000d;
-                        MainActivity.emitStats(SpeedCounter.format(tx - prev[0], rx - prev[1], dt));
-                    }
-                    prev = new long[]{tx, rx}; prevAt = now;
-                } catch (Throwable e) { MainActivity.emitStats("↑ --  ↓ --"); }
+                    double dt = (now - prevAt) / 1_000_000_000d;
+                    publishSpeed(id, SpeedCounter.format(tx - prev[0], rx - prev[1], dt));
+                    prev[0] = tx; prev[1] = rx; prevAt = now;
+                } catch (RuntimeException | LinkageError e) { publishSpeed(id, NO_RATE); }
             }
         }, "ccmvpn-stats");
         statThread.start();
@@ -179,12 +182,37 @@ public final class CcmVpnService extends VpnService {
         if (active == id) throw new IOException("隧道端口未就绪: " + port);
     }
 
-    private void startForegroundCompat(String message) {
+    private void startForegroundCompat() {
         NotificationManager nm = getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel("ccmvpn", "CCMVPN", NotificationManager.IMPORTANCE_LOW));
-        PendingIntent pi = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
-        Notification n = new Notification.Builder(this, "ccmvpn").setContentTitle("CCMVPN Next").setContentText(message).setSmallIcon(R.drawable.ic_vpn_status).setContentIntent(pi).setOngoing(true).build();
+        Intent open = new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        PendingIntent pi = PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE);
+        lastRate = null;
+        notification = new Notification.Builder(this, "ccmvpn")
+                .setSmallIcon(R.drawable.ic_vpn_status).setContentIntent(pi)
+                .setCategory(Notification.CATEGORY_SERVICE).setOngoing(true)
+                .setOnlyAlertOnce(true).setShowWhen(false)
+                .setContentTitle("CCMVPN Next").setContentText("正在验证节点");
+        if (Build.VERSION.SDK_INT >= 31) notification.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
+        Notification n = notification.build();
         if (Build.VERSION.SDK_INT >= 34) startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE); else startForeground(NOTIFICATION_ID, n);
+    }
+
+    private void publishSpeed(int id, String rate) {
+        main.post(() -> updateSpeed(id, rate));
+    }
+
+    private void updateSpeed(int id, String rate) {
+        if (active != id) return;
+        if (!rate.equals(lastRate)) MainActivity.emitStats(rate);
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            lastRate = null;
+            return;
+        }
+        if (rate.equals(lastRate)) return;
+        getSystemService(NotificationManager.class).notify(NOTIFICATION_ID, notification.setContentTitle(rate).build());
+        lastRate = rate;
     }
 
     private void fail(int id, String message) {
