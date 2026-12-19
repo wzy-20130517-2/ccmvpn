@@ -1,15 +1,21 @@
 package com.ccm.vpn.next;
 
+import java.io.BufferedInputStream;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
-import java.net.Proxy;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
+import java.nio.channels.SelectionKey;
+import java.nio.channels.Selector;
+import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Iterator;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -26,6 +32,7 @@ final class NodeTransport implements Closeable {
     private final ServerSocket listener;
     private final Set<Socket> sockets = ConcurrentHashMap.newKeySet();
     private final ThreadPoolExecutor pool = new ThreadPoolExecutor(0, 256, 30, TimeUnit.SECONDS, new SynchronousQueue<>());
+    private final TcpRelay relay = new TcpRelay(pool, null);
     private volatile String lastFailure;
 
     NodeTransport(String host) throws IOException {
@@ -71,21 +78,67 @@ final class NodeTransport implements Closeable {
         return false;
     }
 
-    private Socket dial() throws IOException {
+    Socket dial(InetAddress[] addresses, int port) throws IOException {
         IOException failure = new IOException("节点 DNS 没有可用地址");
-        for (InetAddress ip : InetAddress.getAllByName(host)) {
-            Socket edge = new Socket(Proxy.NO_PROXY);
-            sockets.add(edge);
-            try {
-                if (listener.isClosed()) throw new IOException("已断开");
-                edge.setTcpNoDelay(true);
-                edge.setReceiveBufferSize(262144);
-                edge.setSendBufferSize(262144);
-                edge.connect(new InetSocketAddress(ip, 443), 3000);
-                return edge;
-            } catch (IOException e) { drop(edge); failure = e; }
+        ArrayList<SocketChannel> pending = new ArrayList<>();
+        SocketChannel winner = null;
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+        long nextAt = 0;
+        int next = 0;
+        try {
+            try (Selector selector = Selector.open()) {
+                while (winner == null) {
+                    if (listener.isClosed() || Thread.currentThread().isInterrupted()) throw new IOException("已断开");
+                    long now = System.nanoTime();
+                    if (now >= deadline) throw new SocketTimeoutException("节点 TCP 连接超时");
+                    if (next < addresses.length && (pending.isEmpty() || now >= nextAt)) {
+                        SocketChannel channel = SocketChannel.open();
+                        pending.add(channel);
+                        sockets.add(channel.socket());
+                        try {
+                            if (listener.isClosed()) throw new IOException("已断开");
+                            channel.configureBlocking(false);
+                            channel.socket().setTcpNoDelay(true);
+                            if (channel.connect(new InetSocketAddress(addresses[next], port))) {
+                                winner = channel;
+                                break;
+                            }
+                            channel.register(selector, SelectionKey.OP_CONNECT);
+                            nextAt = now + TimeUnit.MILLISECONDS.toNanos(250);
+                        } catch (IOException e) {
+                            failure = e;
+                            pending.remove(channel);
+                            drop(channel.socket());
+                            nextAt = 0;
+                        }
+                        next++;
+                        continue;
+                    }
+                    if (pending.isEmpty()) throw failure;
+                    long wake = next < addresses.length ? Math.min(deadline, nextAt) : deadline;
+                    selector.select(Math.max(1, TimeUnit.NANOSECONDS.toMillis(wake - now)));
+                    Iterator<SelectionKey> keys = selector.selectedKeys().iterator();
+                    while (keys.hasNext()) {
+                        SelectionKey key = keys.next();
+                        keys.remove();
+                        SocketChannel channel = (SocketChannel) key.channel();
+                        try {
+                            if (channel.finishConnect()) { winner = channel; break; }
+                        } catch (IOException e) {
+                            failure = e;
+                            pending.remove(channel);
+                            drop(channel.socket());
+                            nextAt = 0;
+                        }
+                    }
+                }
+            }
+            winner.configureBlocking(true);
+            pending.remove(winner);
+            return winner.socket();
+        } finally {
+            for (SocketChannel channel : pending) drop(channel.socket());
         }
-        throw failure;
     }
 
     private void forward(Socket local) {
@@ -93,37 +146,23 @@ final class NodeTransport implements Closeable {
         try {
             local.setSoTimeout(3000);
             local.setTcpNoDelay(true);
-            local.setReceiveBufferSize(262144);
-            local.setSendBufferSize(262144);
-            if (!authorized(local.getInputStream(), host, authorization)) return;
+            BufferedInputStream input = new BufferedInputStream(local.getInputStream(), 4096);
+            if (!authorized(input, host, authorization)) return;
             local.setSoTimeout(0);
-            try { remote = dial(); }
+            try { remote = dial(InetAddress.getAllByName(host), 443); }
             catch (IOException e) {
                 lastFailure = "节点 DNS 或拨号失败: " + e.getMessage();
                 local.getOutputStream().write("HTTP/1.1 502 Bad Gateway\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
                 return;
             }
             lastFailure = null;
-            Socket edge = remote;
             local.getOutputStream().write("HTTP/1.1 200 Connection Established\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
-            pool.execute(() -> pump(local, edge));
-            pump(edge, local);
+            relay.relay(local, remote, input);
         } catch (IOException | RejectedExecutionException ignored) {
         } finally {
             drop(local);
             if (remote != null) drop(remote);
         }
-    }
-
-    private void pump(Socket source, Socket target) {
-        try {
-            byte[] buffer = new byte[131072];
-            InputStream input = source.getInputStream();
-            java.io.OutputStream output = target.getOutputStream();
-            int n;
-            while ((n = input.read(buffer)) != -1) output.write(buffer, 0, n);
-        } catch (IOException ignored) {
-        } finally { drop(source); drop(target); }
     }
 
     private void drop(Socket socket) {

@@ -3,8 +3,6 @@ package com.ccm.vpn.next;
 import java.io.DataInputStream;
 import java.io.EOFException;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -20,7 +18,7 @@ import java.util.concurrent.TimeUnit;
 public final class LocalSocksServer {
     private final int listenPort;
     private final InetSocketAddress upstream;
-    private final SpeedCounter counter;
+    private final TcpRelay relay;
     private final ThreadPoolExecutor workers = new ThreadPoolExecutor(0, 256, 30, TimeUnit.SECONDS, new SynchronousQueue<>());
     private final Set<Socket> sockets = ConcurrentHashMap.newKeySet();
     private volatile ServerSocket server;
@@ -28,7 +26,7 @@ public final class LocalSocksServer {
     public LocalSocksServer(int listenPort, int upstreamPort, SpeedCounter counter) {
         this.listenPort = listenPort;
         this.upstream = new InetSocketAddress("127.0.0.1", upstreamPort);
-        this.counter = counter;
+        relay = new TcpRelay(workers, counter);
     }
 
     public int start(Runnable onFailure) throws IOException {
@@ -55,8 +53,6 @@ public final class LocalSocksServer {
     private void handle(Socket c) {
         try {
             c.setTcpNoDelay(true);
-            c.setReceiveBufferSize(262144);
-            c.setSendBufferSize(262144);
             c.setSoTimeout(5000);
             DataInputStream in = new DataInputStream(c.getInputStream());
             if (in.readUnsignedByte() != 5) return;
@@ -76,8 +72,6 @@ public final class LocalSocksServer {
                     byte[] reply = new byte[2];
                     try {
                         up.setTcpNoDelay(true);
-                        up.setReceiveBufferSize(262144);
-                        up.setSendBufferSize(262144);
                         up.connect(upstream, 500);
                         up.getOutputStream().write(greeting);
                         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(6500);
@@ -95,35 +89,12 @@ public final class LocalSocksServer {
                     up.setSoTimeout(0);
                     c.getOutputStream().write(reply);
                     if (reply[0] != 5 || reply[1] == (byte) 255) return;
-                    relay(c, up);
+                    relay.relay(c, up);
                     return;
                 } finally { drop(up); }
             }
         } catch (IOException | RejectedExecutionException ignored) {
         } finally { drop(c); }
-    }
-
-    private void relay(Socket left, Socket right) throws IOException {
-        workers.execute(() -> {
-            try {
-                copy(left, right, true);
-                right.shutdownOutput();
-            } catch (IOException e) { drop(right); }
-        });
-        copy(right, left, false);
-    }
-
-    private void copy(Socket source, Socket destination, boolean up) throws IOException {
-        InputStream in = source.getInputStream();
-        OutputStream out = destination.getOutputStream();
-        byte[] buf = new byte[131072];
-        int n;
-        while ((n = in.read(buf)) != -1) {
-            out.write(buf, 0, n);
-            if (counter != null) {
-                if (up) counter.addUp(n); else counter.addDown(n);
-            }
-        }
     }
 
     private void drop(Socket socket) {
