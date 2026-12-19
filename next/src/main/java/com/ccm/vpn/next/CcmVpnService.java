@@ -108,8 +108,9 @@ public final class CcmVpnService extends VpnService {
     }
 
     private void startCloudflared(String host, int localPort) throws IOException {
-        File bin = new File(getFilesDir(), "cloudflared-linux-arm64");
-        if (!bin.exists()) { try (java.io.InputStream in = getAssets().open("cloudflared-linux-arm64")) { java.nio.file.Files.copy(in, bin.toPath()); } bin.setExecutable(true); }
+        File bin = new File(getApplicationInfo().nativeLibraryDir, "libcloudflared.so");
+        if (!bin.isFile()) throw new IOException("APK 缺少 arm64 cloudflared");
+        if (!bin.canExecute()) throw new IOException("cloudflared 所在目录不可执行: " + bin.getParent());
         cloudflared = new ProcessBuilder(bin.getAbsolutePath(), "access", "tcp", "--hostname", host, "--url", "127.0.0.1:" + localPort)
                 .redirectErrorStream(true).redirectOutput(new File(getFilesDir(), "cloudflared.log")).start();
     }

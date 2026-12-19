@@ -1,0 +1,10 @@
+<resources>
+    <color name="ccm_bg">#0B1020</color>
+    <color name="ccm_surface">#141B2F</color>
+    <color name="ccm_surface_2">#1C2740</color>
+    <color name="ccm_blue">#6EA8FE</color>
+    <color name="ccm_green">#4DD4A5</color>
+    <color name="ccm_text">#F4F7FF</color>
+    <color name="ccm_muted">#9BA8C7</color>
+    <color name="ccm_red">#FF7C8A</color>
+</resources>

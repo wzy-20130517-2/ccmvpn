@@ -17,7 +17,6 @@ android {
     }
     sourceSets { getByName("main") { assets.srcDirs("src/main/assets"); jniLibs.srcDirs("src/main/jniLibs") } }
     packaging { jniLibs.useLegacyPackaging = true }
-    androidResources { noCompress += "cloudflared-linux-arm64" }
 }
 
 dependencies {
