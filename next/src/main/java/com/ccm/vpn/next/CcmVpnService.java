@@ -13,6 +13,7 @@ import android.util.Log;
 import org.amnezia.awg.hevtunnel.TProxyService;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
@@ -132,8 +133,15 @@ public final class CcmVpnService extends VpnService {
         File bin = new File(getApplicationInfo().nativeLibraryDir, "libcloudflared.so");
         if (!bin.isFile()) throw new IOException("APK 缺少 arm64 cloudflared");
         if (!bin.canExecute()) throw new IOException("cloudflared 所在目录不可执行: " + bin.getParent());
-        cloudflared = new ProcessBuilder(bin.getAbsolutePath(), "access", "tcp", "--hostname", host, "--url", "127.0.0.1:" + localPort, "--no-tls-verify")
-                .redirectErrorStream(true).redirectOutput(new File(getFilesDir(), "cloudflared.log")).start();
+        File ca = new File(getFilesDir(), "roots.pem");
+        try (InputStream in = getAssets().open("roots.pem"); FileOutputStream out = new FileOutputStream(ca)) {
+            byte[] buffer = new byte[8192]; int count;
+            while ((count = in.read(buffer)) != -1) out.write(buffer, 0, count);
+        }
+        ProcessBuilder command = new ProcessBuilder(bin.getAbsolutePath(), "access", "tcp", "--hostname", host, "--url", "127.0.0.1:" + localPort)
+                .redirectErrorStream(true).redirectOutput(new File(getFilesDir(), "cloudflared.log"));
+        command.environment().put("SSL_CERT_FILE", ca.getAbsolutePath());
+        cloudflared = command.start();
     }
 
     private void verifyNode(int id, int port) throws IOException, InterruptedException {
