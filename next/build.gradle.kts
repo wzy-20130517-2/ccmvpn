@@ -17,11 +17,10 @@ android {
     }
     sourceSets { getByName("main") { assets.srcDirs("src/main/assets"); jniLibs.srcDirs("src/main/jniLibs") } }
     packaging { jniLibs.useLegacyPackaging = true }
+    androidResources { noCompress += "cloudflared-linux-arm64" }
 }
 
 dependencies {
     implementation(files("libs/hevtunnel-1.0.0.aar"))
     testImplementation("junit:junit:4.13.2")
 }
-
-androidResources { noCompress += "cloudflared-linux-arm64" }
