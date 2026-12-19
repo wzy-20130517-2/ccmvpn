@@ -132,7 +132,7 @@ public final class CcmVpnService extends VpnService {
         File bin = new File(getApplicationInfo().nativeLibraryDir, "libcloudflared.so");
         if (!bin.isFile()) throw new IOException("APK 缺少 arm64 cloudflared");
         if (!bin.canExecute()) throw new IOException("cloudflared 所在目录不可执行: " + bin.getParent());
-        cloudflared = new ProcessBuilder(bin.getAbsolutePath(), "access", "tcp", "--hostname", host, "--url", "127.0.0.1:" + localPort)
+        cloudflared = new ProcessBuilder(bin.getAbsolutePath(), "access", "tcp", "--hostname", host, "--url", "127.0.0.1:" + localPort, "--no-tls-verify")
                 .redirectErrorStream(true).redirectOutput(new File(getFilesDir(), "cloudflared.log")).start();
     }
 
