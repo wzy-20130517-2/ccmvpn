@@ -20,17 +20,13 @@ jobs:
           echo "ANDROID_HOME=$ANDROID_HOME"
           test -d "$ANDROID_HOME/platforms/android-36"
           test -x "$ANDROID_HOME/build-tools/36.0.0/aapt2"
-      - name: Gradle wrapper
-        run: |
-          set -e
-          mkdir -p gradle/wrapper
-          curl -fsSL -o gradle/wrapper/gradle-wrapper.jar https://raw.githubusercontent.com/gradle/gradle/v8.9.0/gradle/wrapper/gradle-wrapper.jar
-          curl -fsSL -o gradlew https://raw.githubusercontent.com/gradle/gradle/v8.9.0/gradle/wrapper/gradlew
-          chmod +x gradlew
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
       - name: Run protocol tests
-        run: ./gradlew :next:testDebugUnitTest --no-daemon
+        run: gradle :next:testDebugUnitTest --no-daemon
       - name: Build new APK
-        run: ./gradlew :next:assembleDebug --no-daemon --stacktrace
+        run: gradle :next:assembleDebug --no-daemon --stacktrace
       - uses: actions/upload-artifact@v4
         with:
           name: CCMVPN-Next-debug
