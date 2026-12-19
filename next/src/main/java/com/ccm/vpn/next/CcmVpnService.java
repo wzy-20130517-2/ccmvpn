@@ -76,10 +76,10 @@ public final class CcmVpnService extends VpnService {
         startCloudflared(host, tunnelPort, id);
         verifyNode(id, tunnelPort);
         if (active != id) return;
-        if (mode == Mode.PORT) {
-            portServer = new LocalSocksServer(localPort, "127.0.0.1", tunnelPort, counter);
-            portServer.start(() -> fail(id, "本地 SOCKS 监听失败"));
-        } else {
+        portServer = new LocalSocksServer(mode == Mode.PORT ? localPort : 0, tunnelPort,
+                mode == Mode.PORT ? counter : null);
+        int relayPort = portServer.start(() -> fail(id, "本地 SOCKS 监听失败"));
+        if (mode != Mode.PORT) {
             Builder builder = new Builder().setSession("CCMVPN Next").setMtu(1400).addAddress("198.18.0.1", 32);
             if (mode == Mode.GLOBAL) builder.addRoute("0.0.0.0", 0).addDnsServer("198.18.0.2");
             if (mode == Mode.APPS) {
@@ -90,7 +90,7 @@ public final class CcmVpnService extends VpnService {
                 for (String pkg : selected) try { builder.addAllowedApplication(pkg); } catch (Exception e) { throw new IOException("应用不可用: " + pkg, e); }
             } else builder.addDisallowedApplication(getPackageName());
             tun = builder.establish(); if (tun == null) throw new IOException("系统拒绝建立 VPN");
-            File config = writeHevConfig(tunnelPort);
+            File config = writeHevConfig(relayPort);
             TProxyService.TProxyStartService(config.getAbsolutePath(), tun.getFd());
             hevStarted = true;
         }
@@ -154,6 +154,7 @@ public final class CcmVpnService extends VpnService {
 
     private void verifyNode(int id, int port) throws IOException, InterruptedException {
         long until = android.os.SystemClock.elapsedRealtime() + 15000;
+        int attempts = 0;
         while (active == id && android.os.SystemClock.elapsedRealtime() < until) {
             if (!cloudflared.isAlive()) throw new IOException("cloudflared 已退出，退出码 " + cloudflared.exitValue());
             try (Socket socket = new Socket()) {
@@ -161,14 +162,17 @@ public final class CcmVpnService extends VpnService {
                 if (active != id) return;
                 try { socket.connect(new InetSocketAddress("127.0.0.1", port), 250); }
                 catch (IOException notReady) { Thread.sleep(150); continue; }
-                socket.setSoTimeout(12000);
+                socket.setSoTimeout(++attempts == 1 ? 7000 : 9000);
                 Socks5.checkConnect(socket.getInputStream(), socket.getOutputStream());
                 if (!cloudflared.isAlive()) throw new IOException("隧道进程已退出，请检查本地端口");
                 return;
             } catch (IOException e) {
+                if (attempts == 1 && (e instanceof SocketTimeoutException || e instanceof java.io.EOFException
+                        || e instanceof java.net.SocketException)) continue;
                 String failure = transport.failure();
                 if (failure != null) throw new IOException(failure, e);
                 if (e instanceof SocketTimeoutException) throw new IOException("节点握手或出口连接超时", e);
+                if (e instanceof java.io.EOFException) throw new IOException("节点在握手期间断开", e);
                 throw e;
             } finally { probe = null; }
         }
