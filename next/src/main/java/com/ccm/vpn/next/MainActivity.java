@@ -1,260 +1,316 @@
 package com.ccm.vpn.next;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
-import android.content.pm.ApplicationInfo;
-import android.content.pm.PackageManager;
-import android.graphics.Color;
+import android.content.pm.ResolveInfo;
+import android.graphics.Canvas;
+import android.graphics.Paint;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.net.VpnService;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
-import android.view.ViewGroup;
-import android.widget.ArrayAdapter;
-import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.ListView;
-import android.widget.RadioButton;
-import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.TextView;
-import android.graphics.drawable.GradientDrawable;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 public final class MainActivity extends Activity {
-    private static final int BG = Color.rgb(11, 16, 32);
-    private static final int SURFACE = Color.rgb(20, 27, 47);
-    private static final int SURFACE_2 = Color.rgb(28, 39, 64);
-    private static final int BLUE = Color.rgb(110, 168, 254);
-    private static final int GREEN = Color.rgb(77, 212, 165);
-    private static final int TEXT = Color.rgb(244, 247, 255);
-    private static final int MUTED = Color.rgb(155, 168, 199);
-    private static final int RED = Color.rgb(255, 124, 138);
-    private static volatile MainActivity current;
+    enum State { IDLE, STARTING, ONLINE, FAILED }
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static MainActivity current;
+    private static State state = State.IDLE;
+    private static String detail = "";
+    private static String rates = "↑  —      ↓  —";
     private ProxySettings settings;
-    private TextView status, speed, statusDot, modeHint;
-    private EditText host, localPort;
-    private RadioButton global, apps, port;
-    private RadioGroup modeGroup;
-    private ListView appList;
-    private final List<ApplicationInfo> launchable = new ArrayList<>();
-    private final List<String> selected = new ArrayList<>();
-    private Button connect;
+    private Mode mode;
+    private String host;
+    private int port;
+    private final Set<String> selected = new HashSet<>();
+    private final TextView[] tabs = new TextView[Mode.values().length];
+    private TextView status, subtitle, speed, hint, endpoint, picker;
+    private Power power;
+    private int bg, surface, raised, blue, green, text, muted, red;
 
-    public static void emitState(String text) {
-        MainActivity activity = current;
-        if (activity != null) activity.runOnUiThread(() -> {
-            activity.status.setText(text);
-            boolean connected = text.contains("已连接");
-            activity.statusDot.setTextColor(connected ? GREEN : text.contains("失败") ? RED : BLUE);
+    static void emitState(State next, String message) {
+        MAIN.post(() -> {
+            state = next;
+            detail = message == null ? "无法启动前台服务" : message;
+            if (next != State.ONLINE) rates = "↑  —      ↓  —";
+            if (current != null) current.render();
         });
     }
-    public static void emitStats(String text) {
-        MainActivity activity = current;
-        if (activity != null) activity.runOnUiThread(() -> activity.speed.setText(text));
-    }
-    public static void emitError(String text) { emitState(text); }
 
-    @Override public void onCreate(Bundle state) {
-        super.onCreate(state);
-        current = this;
+    static void emitError(String message) { emitState(State.FAILED, message); }
+
+    static void emitStats(String value) {
+        MAIN.post(() -> {
+            if (state != State.ONLINE) return;
+            rates = value;
+            if (current != null) current.speed.setText(value);
+        });
+    }
+
+    @Override protected void onCreate(Bundle saved) {
+        super.onCreate(saved);
+        bg = getColor(R.color.ccm_bg);
+        surface = getColor(R.color.ccm_surface);
+        raised = getColor(R.color.ccm_surface_2);
+        blue = getColor(R.color.ccm_blue);
+        green = getColor(R.color.ccm_green);
+        red = getColor(R.color.ccm_red);
+        text = getColor(R.color.ccm_text);
+        muted = getColor(R.color.ccm_muted);
         settings = new ProxySettings(this);
-        buildUi();
-    }
-
-    private void buildUi() {
+        host = settings.host();
+        port = settings.localPort();
+        mode = settings.mode();
+        selected.addAll(Arrays.asList(settings.apps().split("\n")));
+        selected.remove("");
+        selected.remove(getPackageName());
         ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(bg);
         scroll.setFillViewport(true);
-        scroll.setBackgroundColor(BG);
-        LinearLayout root = column(20);
-        root.setPadding(dp(20), dp(26), dp(20), dp(26));
+        scroll.setOnApplyWindowInsetsListener((v, insets) -> {
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets bars = insets.getInsets(android.view.WindowInsets.Type.systemBars() | android.view.WindowInsets.Type.displayCutout());
+                v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+            }
+            return insets;
+        });
+        LinearLayout root = layout(false);
+        root.setPadding(dp(22), dp(16), dp(22), dp(24));
         scroll.addView(root);
-
-        LinearLayout header = row(0);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout heading = column(2);
-        TextView eyebrow = label("SECURE NETWORK", 11, BLUE);
-        eyebrow.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        heading.addView(eyebrow);
-        TextView title = label("CCMVPN", 30, TEXT);
-        title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        heading.addView(title);
-        header.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
-        TextView badge = label("NEXT", 12, BG);
-        badge.setGravity(Gravity.CENTER);
-        badge.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        badge.setBackground(round(BLUE, 14));
-        header.addView(badge, new LinearLayout.LayoutParams(dp(58), dp(32)));
-        root.addView(header);
-
-        LinearLayout statusCard = card();
-        LinearLayout statusRow = row(10);
-        statusRow.setGravity(Gravity.CENTER_VERTICAL);
-        statusDot = label("●", 20, BLUE);
-        statusRow.addView(statusDot, new LinearLayout.LayoutParams(dp(30), -2));
-        LinearLayout statusText = column(2);
-        status = label("未连接", 17, TEXT);
-        status.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        speed = label("↑ 0.00 MB/s    ↓ 0.00 MB/s", 13, MUTED);
-        statusText.addView(status);
-        statusText.addView(speed);
-        statusRow.addView(statusText, new LinearLayout.LayoutParams(0, -2, 1));
-        TextView link = label("● READY", 11, GREEN);
-        link.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        statusRow.addView(link);
-        statusCard.addView(statusRow);
-        root.addView(statusCard);
-
-        root.addView(sectionTitle("连接模式"));
-        modeGroup = new RadioGroup(this);
-        modeGroup.setOrientation(RadioGroup.HORIZONTAL);
-        modeGroup.setPadding(dp(4), dp(4), dp(4), dp(4));
-        modeGroup.setBackground(round(SURFACE, 18));
-        global = mode("全局", "整机流量", true);
-        apps = mode("应用", "按应用", false);
-        port = mode("端口", "SOCKS5", false);
-        modeGroup.addView(global, new RadioGroup.LayoutParams(0, dp(60), 1));
-        modeGroup.addView(apps, new RadioGroup.LayoutParams(0, dp(60), 1));
-        modeGroup.addView(port, new RadioGroup.LayoutParams(0, dp(60), 1));
-        root.addView(modeGroup);
-        modeHint = label("所有 IPv4 流量通过隧道转发", 12, MUTED);
-        modeHint.setPadding(dp(4), dp(7), 0, 0);
-        root.addView(modeHint);
-
-        root.addView(sectionTitle("节点设置"));
-        LinearLayout endpoint = card();
-        endpoint.addView(fieldLabel("ACCESS HOSTNAME"));
-        host = field(settings.host(), false);
-        endpoint.addView(host, new LinearLayout.LayoutParams(-1, dp(48)));
-        LinearLayout portRow = row(12);
-        LinearLayout localBox = column(4);
-        localBox.addView(fieldLabel("本地隧道端口"));
-        localPort = field(String.valueOf(settings.localPort()), true);
-        localBox.addView(localPort, new LinearLayout.LayoutParams(-1, dp(48)));
-        portRow.addView(localBox, new LinearLayout.LayoutParams(0, -2, 1));
-        LinearLayout protocolBox = column(4);
-        protocolBox.addView(fieldLabel("传输协议"));
-        TextView protocol = label("Cloudflare TCP", 14, TEXT);
-        protocol.setGravity(Gravity.CENTER_VERTICAL);
-        protocol.setPadding(dp(14), 0, 0, 0);
-        protocol.setBackground(round(SURFACE_2, 12));
-        protocolBox.addView(protocol, new LinearLayout.LayoutParams(-1, dp(48)));
-        portRow.addView(protocolBox, new LinearLayout.LayoutParams(0, -2, 1));
-        endpoint.addView(portRow);
-        root.addView(endpoint);
-
-        root.addView(sectionTitle("分应用选择"));
-        appList = new ListView(this);
-        appList.setChoiceMode(ListView.CHOICE_MODE_MULTIPLE);
-        appList.setDivider(null);
-        appList.setBackground(round(SURFACE, 16));
-        loadApps();
-        appList.setVisibility(View.GONE);
-        root.addView(appList, new LinearLayout.LayoutParams(-1, dp(230)));
-
-        connect = actionButton("连接 CCMVPN", BLUE);
-        connect.setOnClickListener(v -> requestVpn());
-        root.addView(connect, new LinearLayout.LayoutParams(-1, dp(54)));
-        Button disconnect = actionButton("断开连接", SURFACE_2);
-        disconnect.setTextColor(MUTED);
-        disconnect.setOnClickListener(v -> stopVpn());
-        root.addView(disconnect, new LinearLayout.LayoutParams(-1, dp(48)));
-
-        TextView footer = label("端到端速度取决于节点位置与线路质量", 11, MUTED);
-        footer.setGravity(Gravity.CENTER);
-        footer.setPadding(0, dp(8), 0, 0);
-        root.addView(footer);
-        modeGroup.setOnCheckedChangeListener((group, checkedId) -> updateModeUi());
+        LinearLayout top = layout(true);
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.mipmap.ic_launcher);
+        top.addView(logo, dp(38), dp(38));
+        TextView title = label("CCMVPN", 20, text, true);
+        title.setPadding(dp(10), 0, 0, 0);
+        top.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+        TextView badge = label("NEXT", 11, blue, true);
+        badge.setLetterSpacing(0.12f);
+        top.addView(badge);
+        add(root, top, 0);
+        LinearLayout hero = layout(false);
+        hero.setGravity(Gravity.CENTER);
+        hero.setPadding(0, dp(22), 0, dp(24));
+        power = new Power();
+        power.setOnClickListener(v -> {
+            if (state == State.STARTING || state == State.ONLINE) {
+                startService(new Intent(this, CcmVpnService.class).setAction(CcmVpnService.ACTION_STOP));
+            } else requestVpn();
+        });
+        hero.addView(power, dp(180), dp(180));
+        status = centered("", 23, text, true);
+        status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        add(hero, status, 8);
+        subtitle = centered("", 13, muted, false);
+        subtitle.setTextIsSelectable(true);
+        add(hero, subtitle, 5);
+        speed = centered("", 14, text, false);
+        speed.setTypeface(Typeface.MONOSPACE);
+        add(hero, speed, 18);
+        root.addView(hero, new LinearLayout.LayoutParams(-1, -2, 1));
+        add(root, label("代理模式", 13, muted, true), 6);
+        LinearLayout modes = layout(true);
+        modes.setBackground(round(surface, 18));
+        modes.setPadding(dp(4), dp(4), dp(4), dp(4));
+        for (Mode m : Mode.values()) {
+            TextView tab = centered(m == Mode.APPS ? "分应用" : m.title, 14, text, true);
+            tabs[m.ordinal()] = tab;
+            tab.setMinHeight(dp(46));
+            tab.setOnClickListener(v -> { mode = m; save(); render(); });
+            modes.addView(tab, new LinearLayout.LayoutParams(0, -2, 1));
+        }
+        add(root, modes, 10);
+        hint = label("", 12, muted, false);
+        add(root, hint, 9);
+        picker = card("代理应用");
+        picker.setOnClickListener(v -> chooseApps());
+        add(root, picker, 12);
+        endpoint = card("节点设置");
+        endpoint.setOnClickListener(v -> editServer());
+        add(root, endpoint, 12);
         setContentView(scroll);
+        render();
     }
 
-    private void updateModeUi() {
-        if (apps.isChecked()) {
-            appList.setVisibility(View.VISIBLE);
-            modeHint.setText("只让选中的应用进入 VPN");
-        } else if (port.isChecked()) {
-            appList.setVisibility(View.GONE);
-            modeHint.setText("监听 127.0.0.1 端口，提供 SOCKS5 代理");
-        } else {
-            appList.setVisibility(View.GONE);
-            modeHint.setText("所有 IPv4 流量通过隧道转发");
+    @Override protected void onStart() { super.onStart(); current = this; render(); }
+    @Override protected void onStop() { if (current == this) current = null; super.onStop(); }
+
+    private void render() {
+        boolean online = state == State.ONLINE;
+        boolean busy = online || state == State.STARTING;
+        int accent = online ? green : state == State.FAILED ? red : blue;
+        power.tint = accent;
+        power.invalidate();
+        String action = online ? "断开连接" : busy ? "取消连接" : state == State.FAILED ? "重新连接" : "连接";
+        power.setContentDescription(action);
+        status.setText(online ? "已连接" : busy ? "正在连接" : state == State.FAILED ? "连接失败" : "未连接");
+        status.setTextColor(online || state == State.FAILED ? accent : text);
+        subtitle.setText(detail.isEmpty() ? "轻触电源键" + action : detail);
+        speed.setText(rates);
+        speed.setTextColor(online ? text : muted);
+        for (Mode m : Mode.values()) {
+            TextView tab = tabs[m.ordinal()];
+            tab.setSelected(mode == m);
+            tab.setEnabled(!busy);
+            tab.setTextColor(mode == m ? bg : muted);
+            tab.setBackground(round(mode == m ? blue : surface, 14));
+        }
+        hint.setText(mode == Mode.PORT ? "SOCKS5  ·  127.0.0.1:" + port + "，不接管系统流量" :
+                mode == Mode.APPS ? "仅代理选中的应用" : "代理本机 IPv4 流量，不含 CCMVPN 自身");
+        picker.setVisibility(mode == Mode.APPS ? View.VISIBLE : View.GONE);
+        picker.setText("代理应用    ·    已选 " + selected.size() + " 个");
+        endpoint.setText("节点设置\n" + host + "  ·  " + port);
+        picker.setEnabled(!busy);
+        endpoint.setEnabled(!busy);
+        for (TextView row : new TextView[]{picker, endpoint}) {
+            row.setAlpha(busy ? .68f : 1f);
+            row.setCompoundDrawablesWithIntrinsicBounds(0, 0, busy ? 0 : R.drawable.ic_next, 0);
         }
     }
 
+    private void editServer() {
+        LinearLayout form = layout(false);
+        form.setPadding(dp(22), dp(8), dp(22), 0);
+        EditText name = field(host, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        EditText number = field(String.valueOf(port), InputType.TYPE_CLASS_NUMBER);
+        add(form, label("Cloudflare 主机名", 13, muted, false), 8);
+        add(form, name, 4);
+        add(form, label("本地端口", 13, muted, false), 14);
+        add(form, number, 4);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("节点设置").setView(form)
+                .setNegativeButton("取消", null).setPositiveButton("保存", null).show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String value = name.getText().toString().trim();
+            if (!value.matches("[A-Za-z0-9.-]+")) { name.setError("只填主机名，不含协议或路径"); return; }
+            int n;
+            try { n = Integer.parseInt(number.getText().toString()); }
+            catch (NumberFormatException e) { n = 0; }
+            if (n < 1024 || n > 65534) { number.setError("端口范围为 1024–65534"); return; }
+            host = value; port = n;
+            save(); render(); dialog.dismiss();
+        });
+    }
+
+    private void chooseApps() {
+        Map<String, String> names = new LinkedHashMap<>();
+        Intent query = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+        for (ResolveInfo info : getPackageManager().queryIntentActivities(query, 0)) {
+            String pkg = info.activityInfo.packageName;
+            if (!pkg.equals(getPackageName())) names.put(pkg, info.loadLabel(getPackageManager()).toString());
+        }
+        List<String> keys = new ArrayList<>(names.keySet());
+        keys.sort(Comparator.comparing(names::get));
+        String[] items = new String[keys.size()];
+        boolean[] checked = new boolean[items.length];
+        for (int i = 0; i < items.length; i++) {
+            String key = keys.get(i);
+            items[i] = names.get(key) + "\n" + key;
+            checked[i] = selected.contains(key);
+        }
+        new AlertDialog.Builder(this).setTitle("选择代理应用")
+                .setMultiChoiceItems(items, checked, (d, i, value) -> checked[i] = value)
+                .setNegativeButton("取消", null).setPositiveButton("完成", (d, which) -> {
+                    selected.clear();
+                    for (int i = 0; i < checked.length; i++) if (checked[i]) selected.add(keys.get(i));
+                    save(); render();
+                }).show();
+    }
+
+    private void save() { settings.save(host, port, mode, String.join("\n", selected)); }
     private void requestVpn() {
-        Mode mode = selectedMode();
-        int portNumber = number(localPort, 1081);
-        settings.save(host.getText().toString().trim(), portNumber, mode, selectedPackages());
-        if (mode == Mode.PORT) { startVpn(null); return; }
-        Intent permission = VpnService.prepare(this);
-        if (permission != null) startActivityForResult(permission, 42); else startVpn(mode);
+        if (mode == Mode.APPS && selected.isEmpty()) { chooseApps(); return; }
+        Intent grant = mode == Mode.PORT ? null : VpnService.prepare(this);
+        if (grant == null) startVpn(); else startActivityForResult(grant, 42);
     }
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (request == 42 && result == RESULT_OK) startVpn(selectedMode());
+        if (request != 42) return;
+        if (result == RESULT_OK) startVpn(); else emitState(State.IDLE, "未获得系统 VPN 授权");
     }
-    private void startVpn(Mode mode) {
-        connect.setText("连接中…");
+    private void startVpn() {
+        state = State.STARTING;
+        detail = "正在验证节点，轻触可取消";
+        render();
         Intent intent = new Intent(this, CcmVpnService.class).setAction(CcmVpnService.ACTION_START)
-                .putExtra(CcmVpnService.EXTRA_MODE, (mode == null ? Mode.PORT : mode).name())
-                .putExtra(CcmVpnService.EXTRA_HOST, host.getText().toString().trim())
-                .putExtra(CcmVpnService.EXTRA_LOCAL_PORT, number(localPort, 1081))
-                .putExtra(CcmVpnService.EXTRA_APPS, selectedPackages());
-        if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(intent); else startService(intent);
-    }
-    private void stopVpn() {
-        connect.setText("连接 CCMVPN");
-        startService(new Intent(this, CcmVpnService.class).setAction(CcmVpnService.ACTION_STOP));
+                .putExtra(CcmVpnService.EXTRA_MODE, mode.name()).putExtra(CcmVpnService.EXTRA_HOST, host)
+                .putExtra(CcmVpnService.EXTRA_LOCAL_PORT, port).putExtra(CcmVpnService.EXTRA_APPS, String.join("\n", selected));
+        try { startForegroundService(intent); }
+        catch (RuntimeException e) { emitError(e.getMessage()); }
     }
 
-    private void loadApps() {
-        String saved = settings.apps();
-        if (!saved.isBlank()) selected.addAll(java.util.Arrays.asList(saved.split("\\n")));
-        Intent query = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
-        for (android.content.pm.ResolveInfo info : getPackageManager().queryIntentActivities(query, 0)) {
-            if (info.activityInfo != null && launchable.stream().noneMatch(a -> a.packageName.equals(info.activityInfo.packageName))) launchable.add(info.activityInfo.applicationInfo);
+    private final class Power extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        int tint;
+        Power() { super(MainActivity.this); setFocusable(true); }
+        @Override public CharSequence getAccessibilityClassName() { return "android.widget.Button"; }
+        @Override protected void drawableStateChanged() { super.drawableStateChanged(); invalidate(); }
+        @Override protected void onDraw(Canvas canvas) {
+            float r = Math.min(getWidth(), getHeight()) * .5f;
+            canvas.translate(getWidth() / 2f, getHeight() / 2f);
+            canvas.scale(r / 90, r / 90);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(tint); paint.setAlpha(16); canvas.drawCircle(0, 0, 90, paint);
+            paint.setAlpha(34); canvas.drawCircle(0, 0, 78, paint);
+            paint.setAlpha(isPressed() ? 175 : 255); canvas.drawCircle(0, 0, 65, paint);
+            paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(5); paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setColor(bg); canvas.drawArc(-24, -23, 24, 25, -52, 284, false, paint);
+            canvas.drawLine(0, -28, 0, -3, paint);
         }
-        launchable.sort(Comparator.comparing(a -> String.valueOf(getPackageManager().getApplicationLabel(a))));
-        String[] names = new String[launchable.size()];
-        for (int i = 0; i < names.length; i++) names[i] = getPackageManager().getApplicationLabel(launchable.get(i)) + "\n" + launchable.get(i).packageName;
-        appList.setAdapter(new ArrayAdapter<String>(this, android.R.layout.simple_list_item_multiple_choice, names) {
-            @Override public View getView(int position, View convertView, ViewGroup parent) {
-                TextView view = (TextView) super.getView(position, convertView, parent);
-                view.setTextColor(TEXT); view.setTextSize(13); view.setPadding(dp(16), dp(8), dp(8), dp(8)); view.setBackgroundColor(SURFACE);
-                return view;
-            }
-        });
-        for (int i = 0; i < launchable.size(); i++) appList.setItemChecked(i, selected.contains(launchable.get(i).packageName));
-        appList.setOnItemClickListener((parent, view, position, id) -> {
-            String pkg = launchable.get(position).packageName;
-            if (appList.isItemChecked(position)) { if (!selected.contains(pkg)) selected.add(pkg); } else selected.remove(pkg);
-        });
     }
-    private String selectedPackages() { return String.join("\n", selected); }
-    private Mode selectedMode() { return global.isChecked() ? Mode.GLOBAL : apps.isChecked() ? Mode.APPS : Mode.PORT; }
-
-    private RadioButton mode(String title, String subtitle, boolean checked) {
-        RadioButton radio = new RadioButton(this);
-        radio.setId(View.generateViewId()); radio.setText(title + "\n" + subtitle); radio.setTextSize(13); radio.setTextColor(TEXT); radio.setGravity(Gravity.CENTER); radio.setButtonTintList(new android.content.res.ColorStateList(new int[][]{new int[]{android.R.attr.state_checked}, new int[]{}}, new int[]{BLUE, MUTED})); radio.setChecked(checked); return radio;
+    private LinearLayout layout(boolean horizontal) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(horizontal ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        if (horizontal) box.setGravity(Gravity.CENTER_VERTICAL);
+        return box;
     }
-    private EditText field(String value, boolean numeric) {
-        EditText edit = new EditText(this); edit.setText(value); edit.setSingleLine(); edit.setTextColor(TEXT); edit.setHintTextColor(MUTED); edit.setTextSize(14); edit.setPadding(dp(14), 0, dp(10), 0); edit.setBackground(round(SURFACE_2, 12));
-        if (numeric) edit.setInputType(InputType.TYPE_CLASS_NUMBER); return edit;
+    private void add(LinearLayout box, View child, int margin) {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.topMargin = dp(margin);
+        box.addView(child, params);
     }
-    private TextView fieldLabel(String value) { TextView text = label(value, 10, MUTED); text.setTypeface(Typeface.DEFAULT, Typeface.BOLD); text.setPadding(dp(4), dp(2), 0, dp(6)); return text; }
-    private TextView sectionTitle(String value) { TextView text = label(value, 13, TEXT); text.setTypeface(Typeface.DEFAULT, Typeface.BOLD); text.setPadding(dp(2), dp(8), 0, dp(0)); return text; }
-    private Button actionButton(String value, int color) { Button button = new Button(this); button.setText(value); button.setTextSize(15); button.setTextColor(TEXT); button.setAllCaps(false); button.setTypeface(Typeface.DEFAULT, Typeface.BOLD); button.setBackground(round(color, 16)); return button; }
-    private TextView label(String value, float size, int color) { TextView text = new TextView(this); text.setText(value); text.setTextSize(size); text.setTextColor(color); return text; }
-    private LinearLayout row(int gap) { LinearLayout layout = new LinearLayout(this); layout.setOrientation(LinearLayout.HORIZONTAL); layout.setPadding(0, gap / 2, 0, gap / 2); return layout; }
-    private LinearLayout column(int gap) { LinearLayout layout = new LinearLayout(this); layout.setOrientation(LinearLayout.VERTICAL); layout.setPadding(0, gap / 2, 0, gap / 2); return layout; }
-    private LinearLayout card() { LinearLayout layout = column(12); layout.setPadding(dp(16), dp(14), dp(16), dp(14)); layout.setBackground(round(SURFACE, 18)); return layout; }
-    private GradientDrawable round(int color, int radius) { GradientDrawable drawable = new GradientDrawable(); drawable.setColor(color); drawable.setCornerRadius(dp(radius)); return drawable; }
-    private int number(EditText edit, int fallback) { try { return Integer.parseInt(edit.getText().toString()); } catch (Exception ignored) { return fallback; } }
-    private int dp(int value) { return (int) (value * getResources().getDisplayMetrics().density + 0.5f); }
-    @Override protected void onDestroy() { if (current == this) current = null; super.onDestroy(); }
+    private TextView label(String value, int size, int color, boolean bold) {
+        TextView t = new TextView(this);
+        t.setText(value); t.setTextSize(size); t.setTextColor(color);
+        if (bold) t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        return t;
+    }
+    private TextView centered(String value, int size, int color, boolean bold) {
+        TextView t = label(value, size, color, bold);
+        t.setGravity(Gravity.CENTER); return t;
+    }
+    private TextView card(String title) {
+        TextView row = label(title, 15, text, false);
+        row.setBackground(round(surface, 18)); row.setLineSpacing(dp(5), 1);
+        row.setPadding(dp(18), dp(15), dp(14), dp(15));
+        row.setCompoundDrawablePadding(dp(6)); return row;
+    }
+    private EditText field(String value, int input) {
+        EditText edit = new EditText(this);
+        edit.setSingleLine(); edit.setInputType(input); edit.setText(value);
+        edit.setBackground(round(raised, 12)); edit.setTextColor(text); edit.setTextSize(15);
+        edit.setPadding(dp(12), dp(12), dp(12), dp(12)); return edit;
+    }
+    private GradientDrawable round(int color, int radius) {
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(color); shape.setCornerRadius(dp(radius)); return shape;
+    }
+    private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
 }

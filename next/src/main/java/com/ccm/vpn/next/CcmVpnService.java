@@ -14,6 +14,11 @@ import org.amnezia.awg.hevtunnel.TProxyService;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Set;
@@ -32,40 +37,47 @@ public final class CcmVpnService extends VpnService {
     private SpeedCounter counter;
     private Process cloudflared;
     private Thread statThread;
-    private volatile boolean stopping = true;
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private volatile int active;
+    private volatile Socket probe;
+    private boolean hevStarted;
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && ACTION_STOP.equals(intent.getAction())) { stopAll(true); return START_NOT_STICKY; }
+        if (intent != null && ACTION_STOP.equals(intent.getAction())) { disconnect(); return START_NOT_STICKY; }
         if (intent != null && ACTION_START.equals(intent.getAction())) {
-            stopAll(false);
-            stopping = false;
+            if (active != 0) return START_NOT_STICKY;
+            active = startId;
             Mode mode = Mode.valueOf(intent.getStringExtra(EXTRA_MODE));
             String host = intent.getStringExtra(EXTRA_HOST);
             int localPort = intent.getIntExtra(EXTRA_LOCAL_PORT, 1081);
             String apps = intent.getStringExtra(EXTRA_APPS);
-            startForegroundCompat();
-            new Thread(() -> {
-                try { startAll(mode, host, localPort, apps == null ? "" : apps); }
-                catch (Exception e) { Log.e(TAG, "启动失败", e); MainActivity.emitError("启动失败: " + e.getMessage()); stopAll(false); stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(); }
-            }, "ccmvpn-start").start();
+            startForegroundCompat("正在验证节点");
+            worker.execute(() -> {
+                if (active != startId) return;
+                try { startAll(startId, mode, host, localPort, apps == null ? "" : apps); }
+                catch (Exception | LinkageError e) {
+                    if (active == startId) {
+                        Log.e(TAG, "启动失败", e);
+                        fail(startId, e.getMessage() == null ? e.toString() : e.getMessage());
+                    }
+                }
+            });
         }
         return START_NOT_STICKY;
     }
 
-    private void startAll(Mode mode, String host, int localPort, String apps) throws Exception {
+    private void startAll(int id, Mode mode, String host, int localPort, String apps) throws Exception {
         if (host == null || !host.trim().matches("[A-Za-z0-9.-]+")) throw new IOException("远端 hostname 无效");
         if (localPort < 1024 || localPort > 65534) throw new IOException("本地端口范围无效");
         counter = new SpeedCounter();
         int tunnelPort = localPort + 1;
+        startCloudflared(host, tunnelPort);
+        verifyNode(id, tunnelPort);
+        if (active != id) return;
         if (mode == Mode.PORT) {
-            startCloudflared(host, tunnelPort);
-            waitForPort(tunnelPort);
             portServer = new LocalSocksServer(localPort, "127.0.0.1", tunnelPort, counter);
-            portServer.start();
-            MainActivity.emitState("已连接 · SOCKS5 127.0.0.1:" + localPort);
+            portServer.start(() -> fail(id, "本地 SOCKS 监听失败"));
         } else {
-            startCloudflared(host, tunnelPort);
-            waitForPort(tunnelPort);
             Builder builder = new Builder().setSession("CCMVPN Next").setMtu(1400).addAddress("198.18.0.1", 32);
             if (mode == Mode.GLOBAL) builder.addRoute("0.0.0.0", 0).addDnsServer("198.18.0.2");
             if (mode == Mode.APPS) {
@@ -78,12 +90,21 @@ public final class CcmVpnService extends VpnService {
             tun = builder.establish(); if (tun == null) throw new IOException("系统拒绝建立 VPN");
             File config = writeHevConfig(tunnelPort);
             TProxyService.TProxyStartService(config.getAbsolutePath(), tun.getFd());
-            MainActivity.emitState(mode.title + " · 已连接");
+            hevStarted = true;
         }
+        String description = mode == Mode.PORT ? "SOCKS5  ·  127.0.0.1:" + localPort : mode.title + "  ·  " + host;
+        new android.os.Handler(getMainLooper()).post(() -> {
+            if (active != id) return;
+            startForegroundCompat(description);
+            MainActivity.emitState(MainActivity.State.ONLINE, description);
+        });
+        Process process = cloudflared;
         statThread = new Thread(() -> {
             long[] prev = null; long prevAt = System.nanoTime();
-            while (!stopping) {
+            while (active == id) {
                 try { Thread.sleep(1000); } catch (InterruptedException e) { return; }
+                if (active != id) return;
+                if (!process.isAlive()) { fail(id, "cloudflared 已退出，退出码 " + process.exitValue()); return; }
                 try {
                     long[] s = mode == Mode.PORT ? new long[]{counter.uploaded(), counter.downloaded()} : TProxyService.TProxyGetStats();
                     long now = System.nanoTime();
@@ -115,35 +136,80 @@ public final class CcmVpnService extends VpnService {
                 .redirectErrorStream(true).redirectOutput(new File(getFilesDir(), "cloudflared.log")).start();
     }
 
-    private void waitForPort(int port) throws IOException {
-        long end = System.currentTimeMillis() + 15000;
-        while (!stopping && System.currentTimeMillis() < end) {
-            try (java.net.Socket s = new java.net.Socket()) { s.connect(new java.net.InetSocketAddress("127.0.0.1", port), 250); return; }
-            catch (IOException ignored) { try { Thread.sleep(200); } catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IOException("等待隧道中断"); } }
+    private void verifyNode(int id, int port) throws IOException, InterruptedException {
+        long until = android.os.SystemClock.elapsedRealtime() + 15000;
+        while (active == id && android.os.SystemClock.elapsedRealtime() < until) {
+            if (!cloudflared.isAlive()) throw new IOException("cloudflared 已退出，退出码 " + cloudflared.exitValue());
+            try (Socket socket = new Socket()) {
+                probe = socket;
+                if (active != id) return;
+                try { socket.connect(new InetSocketAddress("127.0.0.1", port), 250); }
+                catch (IOException notReady) { Thread.sleep(150); continue; }
+                socket.setSoTimeout(12000);
+                socket.getOutputStream().write(new byte[]{5, 1, 0});
+                int version = socket.getInputStream().read();
+                if (version == -1) throw new IOException("节点关闭了连接，未收到 SOCKS5 响应");
+                if (version != 5 || socket.getInputStream().read() != 0)
+                    throw new IOException("节点不支持免认证 SOCKS5");
+                if (!cloudflared.isAlive()) throw new IOException("隧道进程已退出，请检查本地端口");
+                return;
+            } catch (SocketTimeoutException e) {
+                throw new IOException("等待节点 SOCKS5 响应超时", e);
+            } finally { probe = null; }
         }
-        if (stopping) throw new IOException("连接已取消");
-        if (cloudflared != null && !cloudflared.isAlive()) throw new IOException("cloudflared 已退出");
-        throw new IOException("隧道端口未就绪: " + port);
+        if (active == id) throw new IOException("隧道端口未就绪: " + port);
     }
 
-    private void startForegroundCompat() {
+    private void startForegroundCompat(String message) {
         NotificationManager nm = getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel("ccmvpn", "CCMVPN", NotificationManager.IMPORTANCE_LOW));
         PendingIntent pi = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
-        Notification n = new Notification.Builder(this, "ccmvpn").setContentTitle("CCMVPN Next").setContentText("代理运行中").setSmallIcon(android.R.drawable.stat_sys_download_done).setContentIntent(pi).setOngoing(true).build();
-        if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE); else startForeground(NOTIFICATION_ID, n);
+        Notification n = new Notification.Builder(this, "ccmvpn").setContentTitle("CCMVPN Next").setContentText(message).setSmallIcon(R.drawable.ic_vpn_status).setContentIntent(pi).setOngoing(true).build();
+        if (Build.VERSION.SDK_INT >= 34) startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE); else startForeground(NOTIFICATION_ID, n);
     }
 
-    private synchronized void stopAll(boolean closeService) {
-        stopping = true;
-        try { TProxyService.TProxyStopService(); } catch (Throwable ignored) {}
+    private void fail(int id, String message) {
+        new android.os.Handler(getMainLooper()).post(() -> {
+            if (active != id) return;
+            finishConnection();
+            MainActivity.emitError(message);
+        });
+    }
+
+    private void disconnect() {
+        finishConnection();
+        MainActivity.emitState(MainActivity.State.IDLE, "");
+    }
+
+    private void finishConnection() {
+        active = 0;
+        Socket socket = probe;
+        if (socket != null) try { socket.close(); } catch (IOException ignored) {}
+        worker.execute(this::release);
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        stopSelf();
+    }
+
+    private void release() {
+        if (statThread != null) statThread.interrupt(); statThread = null;
+        if (hevStarted) { TProxyService.TProxyStopService(); hevStarted = false; }
         if (tun != null) try { tun.close(); } catch (IOException ignored) {}
         tun = null;
         if (portServer != null) portServer.stop(); portServer = null;
         if (cloudflared != null) { cloudflared.destroy(); cloudflared = null; }
-        if (statThread != null) statThread.interrupt(); statThread = null;
-        if (closeService) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(); MainActivity.emitState("已断开"); }
     }
-    @Override public void onRevoke() { stopAll(true); super.onRevoke(); }
-    @Override public void onDestroy() { stopAll(false); super.onDestroy(); }
+    @Override public void onRevoke() {
+        new android.os.Handler(getMainLooper()).post(() -> { if (active != 0) disconnect(); });
+    }
+    @Override public void onDestroy() {
+        if (active != 0) {
+            active = 0;
+            Socket socket = probe;
+            if (socket != null) try { socket.close(); } catch (IOException ignored) {}
+            worker.execute(this::release);
+            MainActivity.emitState(MainActivity.State.IDLE, "");
+        }
+        worker.shutdown();
+        super.onDestroy();
+    }
 }

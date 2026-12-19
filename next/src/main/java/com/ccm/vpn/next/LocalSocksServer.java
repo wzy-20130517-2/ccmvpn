@@ -20,11 +20,22 @@ public final class LocalSocksServer {
     public LocalSocksServer(int listenPort, String upstreamHost, int upstreamPort, SpeedCounter counter) {
         this.listenPort = listenPort; this.upstreamHost = upstreamHost; this.upstreamPort = upstreamPort; this.counter = counter;
     }
-    public void start() throws IOException {
-        server = new ServerSocket(); server.setReuseAddress(true); server.bind(new InetSocketAddress("127.0.0.1", listenPort));
+    public void start(Runnable onFailure) throws IOException {
+        ServerSocket listener = new ServerSocket();
+        server = listener;
+        listener.setReuseAddress(true);
+        listener.bind(new InetSocketAddress("127.0.0.1", listenPort));
         workers.execute(() -> {
-            while (!workers.isShutdown() && server != null) try { Socket client = server.accept(); workers.execute(() -> handle(client)); }
-            catch (IOException ignored) { if (server != null) MainActivity.emitError("本地 SOCKS 监听失败"); }
+            while (!listener.isClosed()) {
+                try {
+                    Socket client = listener.accept();
+                    try { workers.execute(() -> handle(client)); }
+                    catch (java.util.concurrent.RejectedExecutionException stopped) { client.close(); return; }
+                } catch (IOException e) {
+                    if (server != null) onFailure.run();
+                    return;
+                }
+            }
         });
     }
     private void handle(Socket client) {
