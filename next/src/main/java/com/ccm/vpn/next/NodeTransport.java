@@ -32,6 +32,7 @@ final class NodeTransport implements Closeable {
     private final ServerSocket listener;
     private final Set<Socket> sockets = ConcurrentHashMap.newKeySet();
     private final ThreadPoolExecutor pool = new ThreadPoolExecutor(0, 256, 30, TimeUnit.SECONDS, new SynchronousQueue<>());
+    private final EdgeHealth health = new EdgeHealth();
     private final TcpRelay relay = new TcpRelay(pool, null);
     private volatile String lastFailure;
 
@@ -78,7 +79,8 @@ final class NodeTransport implements Closeable {
         return false;
     }
 
-    Socket dial(InetAddress[] addresses, int port) throws IOException {
+    Socket dial(InetAddress[] resolved, int port) throws IOException {
+        InetAddress[] addresses = health.order(resolved, System.nanoTime());
         IOException failure = new IOException("节点 DNS 没有可用地址");
         ArrayList<SocketChannel> pending = new ArrayList<>();
         SocketChannel winner = null;
@@ -157,7 +159,7 @@ final class NodeTransport implements Closeable {
             }
             lastFailure = null;
             local.getOutputStream().write("HTTP/1.1 200 Connection Established\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
-            relay.relay(local, remote, input);
+            relay.relay(local, remote, input, health.new Download(remote.getInetAddress()));
         } catch (IOException | RejectedExecutionException ignored) {
         } finally {
             drop(local);

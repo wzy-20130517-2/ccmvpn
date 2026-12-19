@@ -20,10 +20,11 @@ final class TcpRelay {
     }
 
     void relay(Socket client, Socket upstream) throws IOException {
-        relay(client, upstream, client.getInputStream());
+        relay(client, upstream, client.getInputStream(), null);
     }
 
-    void relay(Socket client, Socket upstream, InputStream clientInput) throws IOException {
+    void relay(Socket client, Socket upstream, InputStream clientInput,
+               EdgeHealth.Download download) throws IOException {
         Future<?> upload = workers.submit(() -> {
             try {
                 transfer(clientInput, upstream, true);
@@ -40,8 +41,11 @@ final class TcpRelay {
             byte[] bytes = new byte[65536];
             ByteBuffer buffer = ByteBuffer.wrap(bytes);
             OutputStream output = client.getOutputStream();
-            int n;
-            while ((n = channel.read(buffer)) != -1) {
+            while (true) {
+                long start = System.nanoTime();
+                int n = channel.read(buffer);
+                if (n < 0) break;
+                if (download != null && n > 0) download.received(start, System.nanoTime(), n);
                 output.write(bytes, 0, n);
                 if (counter != null) counter.addDown(n);
                 buffer.clear();
