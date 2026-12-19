@@ -12,6 +12,25 @@ import java.nio.charset.StandardCharsets;
 public final class Socks5 {
     private Socks5() {}
 
+    static void checkConnect(InputStream in, OutputStream out) throws IOException {
+        out.write(new byte[]{5, 1, 0});
+        out.flush();
+        if (readU8(in) != 5 || readU8(in) != 0) throw new IOException("节点不接受 SOCKS5 免认证握手");
+        byte[] domain = "cloudflare.com".getBytes(StandardCharsets.US_ASCII);
+        byte[] request = new byte[domain.length + 7];
+        request[0] = 5; request[1] = 1; request[3] = 3; request[4] = (byte)domain.length;
+        System.arraycopy(domain, 0, request, 5, domain.length);
+        request[request.length - 2] = 1;
+        request[request.length - 1] = (byte)187;
+        out.write(request);
+        out.flush();
+        byte[] reply = readFully(in, 4);
+        if (reply[0] != 5 || reply[2] != 0) throw new IOException("SOCKS5 出口响应无效");
+        if (reply[1] != 0) throw new IOException("节点连接 cloudflare.com:443 失败，SOCKS5 错误码 " + (reply[1] & 255));
+        skipAddress(in, reply[3] & 255);
+        skipFully(in, 2);
+    }
+
     public static InetSocketAddress readRequest(InputStream in, OutputStream out) throws IOException {
         int version = readU8(in);
         if (version != 5) throw new IOException("SOCKS version " + version);

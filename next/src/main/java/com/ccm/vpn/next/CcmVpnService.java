@@ -37,6 +37,7 @@ public final class CcmVpnService extends VpnService {
     private LocalSocksServer portServer;
     private SpeedCounter counter;
     private Process cloudflared;
+    private NodeTransport transport;
     private Thread statThread;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private volatile int active;
@@ -72,7 +73,7 @@ public final class CcmVpnService extends VpnService {
         if (localPort < 1024 || localPort > 65534) throw new IOException("本地端口范围无效");
         counter = new SpeedCounter();
         int tunnelPort = localPort + 1;
-        startCloudflared(host, tunnelPort);
+        startCloudflared(host, tunnelPort, id);
         verifyNode(id, tunnelPort);
         if (active != id) return;
         if (mode == Mode.PORT) {
@@ -113,7 +114,7 @@ public final class CcmVpnService extends VpnService {
                     long tx = mode == Mode.PORT ? s[0] : s[1]; long rx = mode == Mode.PORT ? s[1] : s[3];
                     if (prev != null) {
                         double dt = (now - prevAt) / 1_000_000_000d;
-                        MainActivity.emitStats(String.format(java.util.Locale.US, "↑ %.2f MB/s  ↓ %.2f MB/s", Math.max(0, tx - prev[0]) / dt / 1_000_000d, Math.max(0, rx - prev[1]) / dt / 1_000_000d));
+                        MainActivity.emitStats(SpeedCounter.format(tx - prev[0], rx - prev[1], dt));
                     }
                     prev = new long[]{tx, rx}; prevAt = now;
                 } catch (Throwable e) { MainActivity.emitStats("↑ --  ↓ --"); }
@@ -124,12 +125,14 @@ public final class CcmVpnService extends VpnService {
 
     private File writeHevConfig(int socksPort) throws IOException {
         File file = new File(getFilesDir(), "hev-tunnel.yml");
-        String text = "tunnel:\n  mtu: 1400\n  ipv4: 198.18.0.1\nsocks5:\n  port: " + socksPort + "\n  address: 127.0.0.1\n  udp: 'tcp'\n  pipeline: true\nmapdns:\n  address: 198.18.0.2\n  port: 53\n  network: 100.64.0.0\n  netmask: 255.192.0.0\n  cache-size: 10000\nmisc:\n  task-stack-size: 86016\n  tcp-buffer-size: 65536\n  max-session-count: 256\n  connect-timeout: 15000\n  tcp-read-write-timeout: 300000\n  udp-read-write-timeout: 60000\n  log-level: warn\n";
+        File log = new File(getFilesDir(), "hev-tunnel.log");
+        if (log.length() > 512 * 1024) try (FileOutputStream out = new FileOutputStream(log)) { out.getChannel().truncate(0); }
+        String text = "tunnel:\n  mtu: 1400\n  ipv4: 198.18.0.1\nsocks5:\n  port: " + socksPort + "\n  address: 127.0.0.1\n  udp: 'tcp'\nmapdns:\n  address: 198.18.0.2\n  port: 53\n  network: 100.64.0.0\n  netmask: 255.192.0.0\n  cache-size: 10000\nmisc:\n  task-stack-size: 86016\n  tcp-buffer-size: 65536\n  max-session-count: 256\n  connect-timeout: 15000\n  tcp-read-write-timeout: 300000\n  udp-read-write-timeout: 60000\n  log-level: warn\n  log-file: " + log.getAbsolutePath() + "\n";
         try (FileOutputStream out = new FileOutputStream(file)) { out.write(text.getBytes(java.nio.charset.StandardCharsets.UTF_8)); }
         return file;
     }
 
-    private void startCloudflared(String host, int localPort) throws IOException {
+    private void startCloudflared(String host, int localPort, int id) throws IOException, InterruptedException {
         File bin = new File(getApplicationInfo().nativeLibraryDir, "libcloudflared.so");
         if (!bin.isFile()) throw new IOException("APK 缺少 arm64 cloudflared");
         if (!bin.canExecute()) throw new IOException("cloudflared 所在目录不可执行: " + bin.getParent());
@@ -138,9 +141,14 @@ public final class CcmVpnService extends VpnService {
             byte[] buffer = new byte[8192]; int count;
             while ((count = in.read(buffer)) != -1) out.write(buffer, 0, count);
         }
+        if (active != id) throw new InterruptedException();
+        transport = new NodeTransport(host);
         ProcessBuilder command = new ProcessBuilder(bin.getAbsolutePath(), "access", "tcp", "--hostname", host, "--url", "127.0.0.1:" + localPort)
                 .redirectErrorStream(true).redirectOutput(new File(getFilesDir(), "cloudflared.log"));
         command.environment().put("SSL_CERT_FILE", ca.getAbsolutePath());
+        command.environment().put("HTTPS_PROXY", transport.proxyUrl());
+        command.environment().remove("NO_PROXY");
+        command.environment().remove("no_proxy");
         cloudflared = command.start();
     }
 
@@ -154,15 +162,14 @@ public final class CcmVpnService extends VpnService {
                 try { socket.connect(new InetSocketAddress("127.0.0.1", port), 250); }
                 catch (IOException notReady) { Thread.sleep(150); continue; }
                 socket.setSoTimeout(12000);
-                socket.getOutputStream().write(new byte[]{5, 1, 0});
-                int version = socket.getInputStream().read();
-                if (version == -1) throw new IOException("节点关闭了连接，未收到 SOCKS5 响应");
-                if (version != 5 || socket.getInputStream().read() != 0)
-                    throw new IOException("节点不支持免认证 SOCKS5");
+                Socks5.checkConnect(socket.getInputStream(), socket.getOutputStream());
                 if (!cloudflared.isAlive()) throw new IOException("隧道进程已退出，请检查本地端口");
                 return;
-            } catch (SocketTimeoutException e) {
-                throw new IOException("等待节点 SOCKS5 响应超时", e);
+            } catch (IOException e) {
+                String failure = transport.failure();
+                if (failure != null) throw new IOException(failure, e);
+                if (e instanceof SocketTimeoutException) throw new IOException("节点握手或出口连接超时", e);
+                throw e;
             } finally { probe = null; }
         }
         if (active == id) throw new IOException("隧道端口未就绪: " + port);
@@ -205,6 +212,7 @@ public final class CcmVpnService extends VpnService {
         tun = null;
         if (portServer != null) portServer.stop(); portServer = null;
         if (cloudflared != null) { cloudflared.destroy(); cloudflared = null; }
+        if (transport != null) { transport.close(); transport = null; }
     }
     @Override public void onRevoke() {
         new android.os.Handler(getMainLooper()).post(() -> { if (active != 0) disconnect(); });
