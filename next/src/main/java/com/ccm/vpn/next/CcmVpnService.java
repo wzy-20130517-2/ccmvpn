@@ -1,0 +1,148 @@
+package com.ccm.vpn.next;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.net.VpnService;
+import android.os.Build;
+import android.os.ParcelFileDescriptor;
+import android.util.Log;
+import org.amnezia.awg.hevtunnel.TProxyService;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
+
+public final class CcmVpnService extends VpnService {
+    public static final String ACTION_START = "com.ccm.vpn.next.START";
+    public static final String ACTION_STOP = "com.ccm.vpn.next.STOP";
+    public static final String EXTRA_MODE = "mode";
+    public static final String EXTRA_HOST = "host";
+    public static final String EXTRA_LOCAL_PORT = "local_port";
+    public static final String EXTRA_APPS = "apps";
+    private static final String TAG = "CcmVpnNext";
+    private static final int NOTIFICATION_ID = 41;
+    private ParcelFileDescriptor tun;
+    private LocalSocksServer portServer;
+    private SpeedCounter counter;
+    private Process cloudflared;
+    private Thread statThread;
+    private volatile boolean stopping = true;
+
+    @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && ACTION_STOP.equals(intent.getAction())) { stopAll(true); return START_NOT_STICKY; }
+        if (intent != null && ACTION_START.equals(intent.getAction())) {
+            stopAll(false);
+            stopping = false;
+            Mode mode = Mode.valueOf(intent.getStringExtra(EXTRA_MODE));
+            String host = intent.getStringExtra(EXTRA_HOST);
+            int localPort = intent.getIntExtra(EXTRA_LOCAL_PORT, 1081);
+            String apps = intent.getStringExtra(EXTRA_APPS);
+            startForegroundCompat();
+            new Thread(() -> {
+                try { startAll(mode, host, localPort, apps == null ? "" : apps); }
+                catch (Exception e) { Log.e(TAG, "启动失败", e); MainActivity.emitError("启动失败: " + e.getMessage()); stopAll(false); stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(); }
+            }, "ccmvpn-start").start();
+        }
+        return START_NOT_STICKY;
+    }
+
+    private void startAll(Mode mode, String host, int localPort, String apps) throws Exception {
+        if (host == null || !host.trim().matches("[A-Za-z0-9.-]+")) throw new IOException("远端 hostname 无效");
+        if (localPort < 1024 || localPort > 65534) throw new IOException("本地端口范围无效");
+        counter = new SpeedCounter();
+        int tunnelPort = localPort + 1;
+        if (mode == Mode.PORT) {
+            startCloudflared(host, tunnelPort);
+            waitForPort(tunnelPort);
+            portServer = new LocalSocksServer(localPort, "127.0.0.1", tunnelPort, counter);
+            portServer.start();
+            MainActivity.emitState("已连接 · SOCKS5 127.0.0.1:" + localPort);
+        } else {
+            startCloudflared(host, tunnelPort);
+            waitForPort(tunnelPort);
+            Builder builder = new Builder().setSession("CCMVPN Next").setMtu(1400).addAddress("198.18.0.1", 32);
+            if (mode == Mode.GLOBAL) builder.addRoute("0.0.0.0", 0).addDnsServer("198.18.0.2");
+            if (mode == Mode.APPS) {
+                Set<String> selected = new HashSet<>(Arrays.asList(apps.split("\\n")));
+                selected.remove(""); selected.remove(getPackageName());
+                if (selected.isEmpty()) throw new IOException("请至少选择一个应用");
+                builder.addRoute("0.0.0.0", 0).addDnsServer("198.18.0.2");
+                for (String pkg : selected) try { builder.addAllowedApplication(pkg); } catch (Exception e) { throw new IOException("应用不可用: " + pkg, e); }
+            } else builder.addDisallowedApplication(getPackageName());
+            tun = builder.establish(); if (tun == null) throw new IOException("系统拒绝建立 VPN");
+            File config = writeHevConfig(tunnelPort);
+            TProxyService.TProxyStartService(config.getAbsolutePath(), tun.getFd());
+            MainActivity.emitState(mode.title + " · 已连接");
+        }
+        statThread = new Thread(() -> {
+            long[] prev = null; long prevAt = System.nanoTime();
+            while (!stopping) {
+                try { Thread.sleep(1000); } catch (InterruptedException e) { return; }
+                try {
+                    long[] s = mode == Mode.PORT ? new long[]{counter.uploaded(), counter.downloaded()} : TProxyService.TProxyGetStats();
+                    long now = System.nanoTime();
+                    if (s == null || (mode != Mode.PORT && s.length != 4)) { MainActivity.emitStats("↑ --  ↓ --"); continue; }
+                    long tx = mode == Mode.PORT ? s[0] : s[1]; long rx = mode == Mode.PORT ? s[1] : s[3];
+                    if (prev != null) {
+                        double dt = (now - prevAt) / 1_000_000_000d;
+                        MainActivity.emitStats(String.format(java.util.Locale.US, "↑ %.2f MB/s  ↓ %.2f MB/s", Math.max(0, tx - prev[0]) / dt / 1_000_000d, Math.max(0, rx - prev[1]) / dt / 1_000_000d));
+                    }
+                    prev = new long[]{tx, rx}; prevAt = now;
+                } catch (Throwable e) { MainActivity.emitStats("↑ --  ↓ --"); }
+            }
+        }, "ccmvpn-stats");
+        statThread.start();
+    }
+
+    private File writeHevConfig(int socksPort) throws IOException {
+        File file = new File(getFilesDir(), "hev-tunnel.yml");
+        String text = "tunnel:\n  mtu: 1400\n  ipv4: 198.18.0.1\nsocks5:\n  port: " + socksPort + "\n  address: 127.0.0.1\n  udp: 'tcp'\n  pipeline: true\nmapdns:\n  address: 198.18.0.2\n  port: 53\n  network: 100.64.0.0\n  netmask: 255.192.0.0\n  cache-size: 10000\nmisc:\n  task-stack-size: 86016\n  tcp-buffer-size: 65536\n  max-session-count: 256\n  connect-timeout: 15000\n  tcp-read-write-timeout: 300000\n  udp-read-write-timeout: 60000\n  log-level: warn\n";
+        try (FileOutputStream out = new FileOutputStream(file)) { out.write(text.getBytes(java.nio.charset.StandardCharsets.UTF_8)); }
+        return file;
+    }
+
+    private void startCloudflared(String host, int localPort) throws IOException {
+        File bin = new File(getFilesDir(), "cloudflared-linux-arm64");
+        if (!bin.exists()) { try (java.io.InputStream in = getAssets().open("cloudflared-linux-arm64")) { java.nio.file.Files.copy(in, bin.toPath()); } bin.setExecutable(true); }
+        cloudflared = new ProcessBuilder(bin.getAbsolutePath(), "access", "tcp", "--hostname", host, "--url", "127.0.0.1:" + localPort)
+                .redirectErrorStream(true).redirectOutput(new File(getFilesDir(), "cloudflared.log")).start();
+    }
+
+    private void waitForPort(int port) throws IOException {
+        long end = System.currentTimeMillis() + 15000;
+        while (!stopping && System.currentTimeMillis() < end) {
+            try (java.net.Socket s = new java.net.Socket()) { s.connect(new java.net.InetSocketAddress("127.0.0.1", port), 250); return; }
+            catch (IOException ignored) { try { Thread.sleep(200); } catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IOException("等待隧道中断"); } }
+        }
+        if (stopping) throw new IOException("连接已取消");
+        if (cloudflared != null && !cloudflared.isAlive()) throw new IOException("cloudflared 已退出");
+        throw new IOException("隧道端口未就绪: " + port);
+    }
+
+    private void startForegroundCompat() {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        nm.createNotificationChannel(new NotificationChannel("ccmvpn", "CCMVPN", NotificationManager.IMPORTANCE_LOW));
+        PendingIntent pi = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+        Notification n = new Notification.Builder(this, "ccmvpn").setContentTitle("CCMVPN Next").setContentText("代理运行中").setSmallIcon(android.R.drawable.stat_sys_download_done).setContentIntent(pi).setOngoing(true).build();
+        if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE); else startForeground(NOTIFICATION_ID, n);
+    }
+
+    private synchronized void stopAll(boolean closeService) {
+        stopping = true;
+        try { TProxyService.TProxyStopService(); } catch (Throwable ignored) {}
+        if (tun != null) try { tun.close(); } catch (IOException ignored) {}
+        tun = null;
+        if (portServer != null) portServer.stop(); portServer = null;
+        if (cloudflared != null) { cloudflared.destroy(); cloudflared = null; }
+        if (statThread != null) statThread.interrupt(); statThread = null;
+        if (closeService) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(); MainActivity.emitState("已断开"); }
+    }
+    @Override public void onRevoke() { stopAll(true); super.onRevoke(); }
+    @Override public void onDestroy() { stopAll(false); super.onDestroy(); }
+}

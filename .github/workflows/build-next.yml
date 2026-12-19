@@ -1,0 +1,36 @@
+name: CCMVPN Next build
+
+on:
+  push:
+    branches: [ ccmvpn-next-ci ]
+  workflow_dispatch:
+    branches: [ ccmvpn-next-ci ]
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install Android SDK
+        run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+      - name: Gradle wrapper
+        run: |
+          set -e
+          mkdir -p gradle/wrapper
+          curl -fsSL -o gradle/wrapper/gradle-wrapper.jar https://raw.githubusercontent.com/gradle/gradle/v8.9.0/gradle/wrapper/gradle-wrapper.jar
+          curl -fsSL -o gradlew https://raw.githubusercontent.com/gradle/gradle/v8.9.0/gradle/wrapper/gradlew
+          chmod +x gradlew
+      - name: Run protocol tests
+        run: ./gradlew :next:testDebugUnitTest --no-daemon
+      - name: Build new APK
+        run: ./gradlew :next:assembleDebug --no-daemon --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CCMVPN-Next-debug
+          path: next/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
