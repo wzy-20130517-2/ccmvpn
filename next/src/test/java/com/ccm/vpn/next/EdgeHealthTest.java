@@ -1,11 +1,12 @@
 package com.ccm.vpn.next;
 
 import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
 import org.junit.Test;
 import static org.junit.Assert.*;
 
@@ -18,77 +19,71 @@ public class EdgeHealthTest {
 
     public EdgeHealthTest() throws Exception {}
 
-    private static long ms(long value) { return TimeUnit.MILLISECONDS.toNanos(value); }
-
-    private void stalled(InetAddress address, long start) {
-        EdgeHealth.Download stream = health.new Download(address);
-        stream.received(ms(start), ms(start), 32768);
-        stream.received(ms(start), ms(start + 2000), 32768);
-        stream.received(ms(start + 2000), ms(start + 4000), 32768);
-    }
-
-    @Test public void repeatedStallsDemoteOnlyFutureDialsAndExpire() {
-        EdgeHealth.Download stream = health.new Download(a);
-        stream.received(0, ms(30), 65536);
-        stream.received(ms(30), ms(2030), 32768);
-        assertArrayEquals(dns, health.order(dns, ms(2030)));
-        stream.received(ms(2030), ms(5543), 16384);
-        assertArrayEquals(dns, health.order(dns, ms(5543)));
-        stream.received(ms(5543), ms(5545), 16384);
-        assertArrayEquals(new InetAddress[]{b, c, a}, health.order(dns, ms(5545)));
+    @Test public void initialWinnerSurvivesDnsReorderingWithoutMutatingInput() {
+        health.plan(dns).connected(c, false);
+        assertArrayEquals(new InetAddress[]{c, a, b}, health.plan(dns).addresses);
         assertArrayEquals(new InetAddress[]{a, b, c}, dns);
-        assertArrayEquals(new InetAddress[]{a}, health.order(new InetAddress[]{a}, ms(6000)));
-        assertArrayEquals(new InetAddress[]{c, b}, health.order(new InetAddress[]{c, b}, ms(6200)));
-        assertEquals(b, health.order(dns, ms(50544))[0]);
-        assertEquals(a, health.order(dns, ms(50545))[0]);
+        InetAddress[] changed = {b, c, a};
+        assertArrayEquals(new InetAddress[]{c, b, a}, health.plan(changed).addresses);
+        assertArrayEquals(new InetAddress[]{b, c, a}, changed);
     }
 
-    @Test public void chatIdleBackpressureAndIsolatedStallsAreNotFailures() {
-        EdgeHealth.Download chat = health.new Download(a);
-        EdgeHealth.Download slowLocal = health.new Download(b);
-        EdgeHealth.Download idle = health.new Download(a);
-        for (int i = 0; i < 6; i++) {
-            chat.received(ms(2000L * i), ms(2000L * i + 1999), 512);
-            slowLocal.received(ms(2500L * i), ms(2500L * i + 1), 65536);
-            idle.received(ms(16000L * i), ms(16000L * (i + 1)), 65536);
+    @Test public void fasterBackupOnlyServesItsOwnConnection() {
+        health.plan(dns).connected(a, false);
+        for (int i = 0; i < 10; i++) {
+            health.plan(dns).connected(b, false);
+            assertEquals(a, health.plan(dns).addresses[0]);
         }
-        EdgeHealth.Download one = health.new Download(a);
-        one.received(0, 0, 65536);
-        one.received(0, ms(2000), 65536);
-        one.received(ms(24000), ms(24010), 65536);
-        one.received(ms(24010), ms(26010), 65536);
-        assertArrayEquals(dns, health.order(dns, ms(27000)));
-        assertArrayEquals(dns, health.order(dns, ms(96000)));
+        health.plan(dns).connected(b, true);
+        assertArrayEquals(new InetAddress[]{b, a, c}, health.plan(dns).addresses);
     }
 
-    @Test public void isolatedStallsOnSeparateConnectionsDoNotCombine() {
-        for (int i = 0; i < 4; i++) {
-            EdgeHealth.Download stream = health.new Download(a);
-            stream.received(0, ms(10), 65536);
-            stream.received(ms(10), ms(2010), 65536);
-        }
-        assertArrayEquals(dns, health.order(dns, ms(2200)));
+    @Test public void missingAddressIsNeverReinsertedAndFailedPlanDoesNotCommit() {
+        health.plan(dns).connected(b, false);
+        assertEquals(0, health.plan(new InetAddress[0]).addresses.length);
+        assertArrayEquals(new InetAddress[]{a, c}, health.plan(new InetAddress[]{a, c}).addresses);
+        assertEquals(b, health.plan(dns).addresses[0]);
+        EdgeHealth.Dial single = health.plan(new InetAddress[]{c});
+        assertArrayEquals(new InetAddress[]{c}, single.addresses);
+        single.connected(c, false);
+        assertEquals(c, health.plan(dns).addresses[0]);
+        assertEquals(a, new EdgeHealth().plan(dns).addresses[0]);
     }
 
-    @Test(timeout = 5000) public void concurrentUpdatesPreserveFallbackAndNewestTimestamp() throws Exception {
-        ExecutorService workers = Executors.newFixedThreadPool(3);
-        CountDownLatch start = new CountDownLatch(1);
+    @Test(timeout = 5000) public void lateWinnerCannotUndoTwoNewerFailovers() throws Exception {
+        health.plan(dns).connected(a, false);
+        EdgeHealth.Dial late = health.plan(dns);
+        CountDownLatch finish = new CountDownLatch(1);
+        ExecutorService pool = Executors.newSingleThreadExecutor();
         try {
-            Future<?> first = workers.submit(() -> { start.await(); stalled(a, 10000); return null; });
-            Future<?> second = workers.submit(() -> { start.await(); stalled(b, 10000); return null; });
-            Future<?> reader = workers.submit(() -> {
-                start.await();
-                for (int i = 0; i < 100; i++) assertEquals(3, health.order(dns, ms(14000)).length);
-                return null;
-            });
-            start.countDown();
-            first.get(); second.get(); reader.get();
-            stalled(a, 0);
-            assertArrayEquals(new InetAddress[]{c, a, b}, health.order(dns, ms(50000)));
-            stalled(c, 46000);
-            assertArrayEquals(dns, health.order(dns, ms(50001)));
-        } finally {
-            workers.shutdownNow();
+            Future<?> old = pool.submit(() -> { finish.await(); late.connected(c, true); return null; });
+            health.plan(dns).connected(b, true);
+            assertEquals(b, health.plan(dns).addresses[0]);
+            health.plan(dns).connected(a, true);
+            finish.countDown();
+            old.get();
+            assertEquals(a, health.plan(dns).addresses[0]);
+        } finally { pool.shutdownNow(); }
+    }
+
+    @Test(timeout = 10000) public void realDialRemembersFallbackAfterRefusal() throws Exception {
+        InetAddress local = InetAddress.getByName("127.0.0.1");
+        InetAddress other = InetAddress.getByName("127.0.0.2");
+        InetAddress[] candidates = {local, other};
+        try (NodeTransport node = new NodeTransport("node.example");
+             ServerSocket backup = new ServerSocket(0, 5, other)) {
+            int port = backup.getLocalPort();
+            try (ServerSocket primary = new ServerSocket(0, 5, local);
+                 Socket initial = node.dial(new InetAddress[]{local}, primary.getLocalPort())) {
+                assertEquals(local, initial.getInetAddress());
+            }
+            try (Socket fallback = node.dial(candidates, port)) {
+                assertEquals(other, fallback.getInetAddress());
+            }
+            try (ServerSocket restored = new ServerSocket(port, 5, local);
+                 Socket next = node.dial(candidates, port)) {
+                assertEquals(other, next.getInetAddress());
+            }
         }
     }
 }

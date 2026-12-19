@@ -42,8 +42,7 @@ public class TcpRelayTest {
             assertTrue(NodeTransport.authorized(input, "node.example", "Basic test"));
             SpeedCounter counter = new SpeedCounter();
             TcpRelay relay = new TcpRelay(workers, counter);
-            EdgeHealth.Download download = new EdgeHealth().new Download(edge.getInetAddress());
-            Future<?> done = workers.submit(() -> { relay.relay(incoming, edge, input, download); return null; });
+            Future<?> done = workers.submit(() -> { relay.relay(incoming, edge, input); return null; });
             assertArrayEquals("first".getBytes(StandardCharsets.US_ASCII), read(peer, 5));
             byte[] block = new byte[65537];
             Random random = new Random(42);

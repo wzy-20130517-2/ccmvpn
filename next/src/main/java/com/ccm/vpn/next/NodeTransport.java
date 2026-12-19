@@ -80,7 +80,10 @@ final class NodeTransport implements Closeable {
     }
 
     Socket dial(InetAddress[] resolved, int port) throws IOException {
-        InetAddress[] addresses = health.order(resolved, System.nanoTime());
+        EdgeHealth.Dial plan = health.plan(resolved);
+        InetAddress[] addresses = plan.addresses;
+        SocketChannel first = null;
+        boolean firstFailed = false;
         IOException failure = new IOException("节点 DNS 没有可用地址");
         ArrayList<SocketChannel> pending = new ArrayList<>();
         SocketChannel winner = null;
@@ -95,6 +98,7 @@ final class NodeTransport implements Closeable {
                     if (now >= deadline) throw new SocketTimeoutException("节点 TCP 连接超时");
                     if (next < addresses.length && (pending.isEmpty() || now >= nextAt)) {
                         SocketChannel channel = SocketChannel.open();
+                        if (next == 0) first = channel;
                         pending.add(channel);
                         sockets.add(channel.socket());
                         try {
@@ -108,6 +112,7 @@ final class NodeTransport implements Closeable {
                             channel.register(selector, SelectionKey.OP_CONNECT);
                             nextAt = now + TimeUnit.MILLISECONDS.toNanos(250);
                         } catch (IOException e) {
+                            if (channel == first) firstFailed = true;
                             failure = e;
                             pending.remove(channel);
                             drop(channel.socket());
@@ -127,6 +132,7 @@ final class NodeTransport implements Closeable {
                         try {
                             if (channel.finishConnect()) { winner = channel; break; }
                         } catch (IOException e) {
+                            if (channel == first) firstFailed = true;
                             failure = e;
                             pending.remove(channel);
                             drop(channel.socket());
@@ -136,6 +142,7 @@ final class NodeTransport implements Closeable {
                 }
             }
             winner.configureBlocking(true);
+            plan.connected(winner.socket().getInetAddress(), firstFailed);
             pending.remove(winner);
             return winner.socket();
         } finally {
@@ -159,7 +166,7 @@ final class NodeTransport implements Closeable {
             }
             lastFailure = null;
             local.getOutputStream().write("HTTP/1.1 200 Connection Established\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
-            relay.relay(local, remote, input, health.new Download(remote.getInetAddress()));
+            relay.relay(local, remote, input);
         } catch (IOException | RejectedExecutionException ignored) {
         } finally {
             drop(local);

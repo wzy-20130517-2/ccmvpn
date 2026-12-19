@@ -1,68 +1,42 @@
 package com.ccm.vpn.next;
 
 import java.net.InetAddress;
-import java.util.Arrays;
-import java.util.Comparator;
-import java.util.HashMap;
-import java.util.Map;
-import java.util.concurrent.TimeUnit;
 
 final class EdgeHealth {
-    private static final long COOLDOWN = TimeUnit.SECONDS.toNanos(45);
-    private final Map<InetAddress, Long> stalled = new HashMap<>();
+    private InetAddress preferred;
+    private long generation;
 
-    synchronized InetAddress[] order(InetAddress[] resolved, long now) {
-        stalled.values().removeIf(at -> now - at >= COOLDOWN);
-        if (resolved.length < 2 || stalled.isEmpty()) return resolved;
-        InetAddress[] ordered = resolved.clone();
-        Arrays.sort(ordered, Comparator.comparingInt(ip -> stalled.containsKey(ip) ? 1 : 0));
-        return ordered;
-    }
+    final class Dial {
+        final InetAddress[] addresses;
+        private final long startedGeneration;
 
-    private synchronized void mark(InetAddress address, long now) {
-        Long previous = stalled.get(address);
-        if (previous == null || now - previous > 0) stalled.put(address, now);
-    }
-
-    final class Download {
-        private static final int BURST_BYTES = 32 * 1024;
-        private final InetAddress address;
-        private long burstStart;
-        private int bytes;
-        private long lastBurst;
-        private boolean active;
-        private boolean resumed;
-        private long firstStall;
-        private boolean seenStall;
-
-        Download(InetAddress address) {
-            this.address = address;
+        private Dial(InetAddress[] addresses) {
+            this.addresses = addresses;
+            startedGeneration = generation;
         }
 
-        // Only time the upstream read. A blocked local write is not evidence against the edge.
-        void received(long readStart, long now, int count) {
-            long wait = now - readStart;
-            long window = TimeUnit.MILLISECONDS.toNanos(800);
-            if (bytes == 0 || now - burstStart >= window) {
-                resumed = active && readStart - lastBurst <= window
-                        && wait >= TimeUnit.MILLISECONDS.toNanos(1500)
-                        && wait <= TimeUnit.SECONDS.toNanos(15);
-                burstStart = now;
-                bytes = 0;
-            }
-            bytes += count;
-            if (bytes < BURST_BYTES) return;
-            active = true;
-            lastBurst = now;
-            if (!resumed) return;
-            resumed = false;
-            if (seenStall && now - firstStall <= TimeUnit.SECONDS.toNanos(20)) {
-                mark(address, now);
-                seenStall = false;
-            } else {
-                firstStall = now;
-                seenStall = true;
+        void connected(InetAddress winner, boolean firstFailed) {
+            synchronized (EdgeHealth.this) {
+                // A late result must not undo a newer failover, even after A -> B -> A.
+                if (generation != startedGeneration || winner.equals(preferred)) return;
+                if (addresses[0].equals(preferred) && !firstFailed) return;
+                preferred = winner;
+                generation++;
             }
         }
+    }
+
+    synchronized Dial plan(InetAddress[] resolved) {
+        InetAddress[] addresses = resolved.clone();
+        if (preferred != null) {
+            for (int i = 0; i < addresses.length; i++) {
+                if (!addresses[i].equals(preferred)) continue;
+                InetAddress first = addresses[i];
+                System.arraycopy(addresses, 0, addresses, 1, i);
+                addresses[0] = first;
+                break;
+            }
+        }
+        return new Dial(addresses);
     }
 }
